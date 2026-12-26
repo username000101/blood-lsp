@@ -6,9 +6,7 @@ use tower_lsp::lsp_types::{
 };
 
 use crate::parser::{DeclKind, BLOOD_SCALAR_TYPES};
-use crate::stdlib::{
-    methods_for_type, std_children, ATTR_DOCS, ERROR_ENTRIES, KEYWORD_DOCS, SERVICE_ENTRIES,
-};
+use crate::stdlib::{current_std_index, methods_for_type, ATTR_DOCS, KEYWORD_DOCS};
 use crate::text::{clamp_char_boundary, dot_prefix_before_offset};
 use crate::workspace::{DocumentState, Workspace};
 
@@ -90,14 +88,16 @@ fn complete_attributes() -> Vec<CompletionItem> {
 }
 
 fn complete_services(workspace: &Workspace) -> Vec<CompletionItem> {
-    let mut items: Vec<CompletionItem> = SERVICE_ENTRIES
-        .iter()
+    let index = current_std_index();
+    let mut items: Vec<CompletionItem> = index
+        .services()
+        .into_iter()
         .map(|e| CompletionItem {
             label: e.label.to_string(),
             kind: Some(e.kind),
             detail: Some(e.detail.to_string()),
-            documentation: Some(markdown_doc(e.doc)),
-            sort_text: Some(format!("0_{}", e.label)),
+            documentation: Some(markdown_doc(&e.doc)),
+            sort_text: Some(format!("{}_{}", e.completion_rank(), e.label)),
             ..Default::default()
         })
         .collect();
@@ -127,14 +127,16 @@ fn complete_services(workspace: &Workspace) -> Vec<CompletionItem> {
 }
 
 fn complete_errors(workspace: &Workspace) -> Vec<CompletionItem> {
-    let mut items: Vec<CompletionItem> = ERROR_ENTRIES
-        .iter()
+    let index = current_std_index();
+    let mut items: Vec<CompletionItem> = index
+        .errors()
+        .into_iter()
         .map(|e| CompletionItem {
             label: e.label.to_string(),
             kind: Some(e.kind),
             detail: Some(e.detail.to_string()),
-            documentation: Some(markdown_doc(e.doc)),
-            sort_text: Some(format!("0_{}", e.label)),
+            documentation: Some(markdown_doc(&e.doc)),
+            sort_text: Some(format!("{}_{}", e.completion_rank(), e.label)),
             ..Default::default()
         })
         .collect();
@@ -213,16 +215,20 @@ fn complete_dot_chain(
     }
 
     // 2. Stdlib module or prelude path (`std.`, `std.sys.`, `std.sys.Fs.`, `Vec.`, ...)
-    for entry in std_children(receiver) {
+    let index = current_std_index();
+    for entry in index.children_of(receiver) {
         if seen.insert(entry.label.to_string()) {
             items.push(CompletionItem {
                 label: entry.label.to_string(),
                 kind: Some(entry.kind),
                 detail: Some(entry.detail.to_string()),
-                documentation: Some(markdown_doc(entry.doc)),
-                insert_text: entry.insert_text.map(ToString::to_string),
-                insert_text_format: entry.insert_text.map(|_| InsertTextFormat::SNIPPET),
-                sort_text: Some(format!("0_{}", entry.label)),
+                documentation: Some(markdown_doc(&entry.doc)),
+                insert_text: entry.insert_text.clone(),
+                insert_text_format: entry
+                    .insert_text
+                    .as_ref()
+                    .map(|_| InsertTextFormat::SNIPPET),
+                sort_text: Some(format!("{}_{}", entry.completion_rank(), entry.label)),
                 ..Default::default()
             });
         }
@@ -288,6 +294,25 @@ fn complete_dot_chain(
                 if seen.insert(m.name.clone()) {
                     items.push(decl_to_completion(&m));
                 }
+            }
+        }
+
+        // Generated std methods for the inferred type.
+        for entry in current_std_index().methods_for_type(&inferred_ty) {
+            if seen.insert(entry.label.clone()) {
+                items.push(CompletionItem {
+                    label: entry.label.clone(),
+                    kind: Some(CompletionItemKind::METHOD),
+                    detail: Some(entry.detail.clone()),
+                    documentation: Some(markdown_doc(&entry.doc)),
+                    insert_text: entry.insert_text.clone(),
+                    insert_text_format: entry
+                        .insert_text
+                        .as_ref()
+                        .map(|_| InsertTextFormat::SNIPPET),
+                    sort_text: Some(format!("{}_{}", entry.completion_rank() + 1, entry.label)),
+                    ..Default::default()
+                });
             }
         }
 
@@ -431,7 +456,12 @@ fn complete_general_scope(
     }
 
     // 5. Builtin scalar types
-    for &ty in BLOOD_SCALAR_TYPES {
+    for &ty in BLOOD_SCALAR_TYPES.iter().filter(|ty| {
+        !matches!(
+            **ty,
+            "u128" | "i128" | "usize" | "isize" | "char" | "simd" | "buf" | "f16"
+        )
+    }) {
         if seen.insert(ty.to_string()) {
             items.push(CompletionItem {
                 label: ty.to_string(),
@@ -476,17 +506,15 @@ fn decl_to_completion(d: &crate::parser::Decl) -> CompletionItem {
 
     let (insert_text, insert_text_format) =
         if matches!(d.kind, DeclKind::Function | DeclKind::Method) {
-            if d.params.is_empty() || (d.kind == DeclKind::Method && d.params.len() == 1) {
+            if d.callable_params().is_empty() {
                 (
                     Some(format!("{}()", d.name)),
                     Some(InsertTextFormat::SNIPPET),
                 )
             } else {
-                let skip = usize::from(d.kind == DeclKind::Method);
                 let args: Vec<String> = d
-                    .params
+                    .callable_params()
                     .iter()
-                    .skip(skip)
                     .enumerate()
                     .map(|(i, p)| match p.modifier.as_deref() {
                         Some("mut") => format!("mut ${{{}:{}}}", i + 1, p.name),
@@ -567,5 +595,69 @@ pub fn demo() {
         assert!(std_labels.contains(&"Fs"));
         assert!(std_labels.contains(&"Stdio"));
         assert!(std_labels.contains(&"Host"));
+    }
+
+    #[test]
+    fn associated_function_completion_keeps_all_parameters() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///tmp/test.blood").unwrap();
+        let src = r#"namespace demo
+
+pub struct Point { pub x: i64, pub y: i64 }
+pub fn Point.new(x: i64, y: i64) -> Point { Point { x, y } }
+pub fn Point.len_sq(p: Point) -> i64 { p.x * p.x + p.y * p.y }
+
+pub fn demo() {
+    let a = Point.
+    let pt = Point.new(3, 4)
+    let b = pt.
+}
+"#;
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+
+        let static_pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.find("Point.\n").unwrap() + 6);
+        let static_items = provide_completions(&ws, &doc, static_pos);
+        let new_item = static_items.iter().find(|i| i.label == "new").unwrap();
+        assert_eq!(new_item.insert_text.as_deref(), Some("new(${1:x}, ${2:y})"));
+
+        let instance_pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.rfind("pt.").unwrap() + 3);
+        let instance_items = provide_completions(&ws, &doc, instance_pos);
+        let len_item = instance_items.iter().find(|i| i.label == "len_sq").unwrap();
+        assert_eq!(len_item.insert_text.as_deref(), Some("len_sq()"));
+    }
+
+    #[test]
+    fn completion_after_indexing_uses_element_type() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///tmp/test.blood").unwrap();
+        let src = r#"namespace demo
+
+pub struct Point { pub x: i64, pub y: i64 }
+pub fn Point.len_sq(p: Point) -> i64 { p.x * p.x + p.y * p.y }
+
+pub fn demo(pts: Vec<Point>) {
+    let a = pts[0].
+}
+"#;
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+        let pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.find("pts[0].").unwrap() + 7);
+        let labels: Vec<String> = provide_completions(&ws, &doc, pos)
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert!(labels.contains(&"x".to_string()), "{labels:?}");
+        assert!(labels.contains(&"len_sq".to_string()), "{labels:?}");
+        assert!(!labels.contains(&"Some".to_string()), "{labels:?}");
     }
 }

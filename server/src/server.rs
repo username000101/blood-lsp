@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,13 +11,15 @@ use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 use tracing::{debug, info};
 
+use crate::diagnostics::run_repo_check;
 use crate::features::inlay_hints::InlayHintSettings;
 use crate::features::{
     code_action, code_lens, completion, hover, inlay_hints, navigation, rename, semantic_tokens,
     signature_help,
 };
+use crate::stdlib::load_std_index;
 use crate::upstream::UpstreamClient;
-use crate::workspace::Workspace;
+use crate::workspace::{canonical_path, canonical_uri, Workspace};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -22,6 +27,7 @@ pub struct ServerConfig {
     pub enable_upstream: bool,
     pub log_level: String,
     pub code_lens_enabled: bool,
+    pub repo_diagnostics: bool,
     pub inlay_hints: InlayHintSettings,
 }
 
@@ -32,6 +38,7 @@ impl Default for ServerConfig {
             enable_upstream: true,
             log_level: "warn".to_string(),
             code_lens_enabled: true,
+            repo_diagnostics: true,
             inlay_hints: InlayHintSettings::default(),
         }
     }
@@ -42,6 +49,11 @@ pub struct BloodLanguageServer {
     config: RwLock<ServerConfig>,
     workspace: Arc<Workspace>,
     upstream: RwLock<Option<Arc<UpstreamClient>>>,
+    root_uri: RwLock<Option<Url>>,
+    workspace_folders: RwLock<Vec<WorkspaceFolder>>,
+    watched_files_dynamic: RwLock<bool>,
+    diagnostics_generation: Arc<AtomicU64>,
+    published_repo_diagnostics: Arc<RwLock<HashMap<Url, Vec<Diagnostic>>>>,
 }
 
 impl BloodLanguageServer {
@@ -51,11 +63,130 @@ impl BloodLanguageServer {
             config: RwLock::new(config),
             workspace: Arc::new(Workspace::new()),
             upstream: RwLock::new(None),
+            root_uri: RwLock::new(None),
+            workspace_folders: RwLock::new(Vec::new()),
+            watched_files_dynamic: RwLock::new(false),
+            diagnostics_generation: Arc::new(AtomicU64::new(0)),
+            published_repo_diagnostics: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
     async fn upstream(&self) -> Option<Arc<UpstreamClient>> {
-        self.upstream.read().await.clone()
+        self.upstream
+            .read()
+            .await
+            .clone()
+            .filter(|upstream| upstream.is_alive())
+    }
+
+    async fn start_upstream(&self) {
+        let cfg = self.config.read().await.clone();
+        if !cfg.enable_upstream {
+            return;
+        }
+        let root_uri = self.root_uri.read().await.clone();
+        let root_path = root_uri.as_ref().and_then(|u| u.to_file_path().ok());
+        let folders = self.workspace_folders.read().await.clone();
+        let upstream = UpstreamClient::start(
+            &cfg.blood_bin,
+            root_path.as_deref(),
+            root_uri.as_ref().map(ToString::to_string),
+            folders
+                .iter()
+                .map(|folder| (folder.uri.to_string(), folder.name.clone()))
+                .collect(),
+            self.client.clone(),
+        )
+        .await;
+        if let Some(upstream) = upstream {
+            let upstream = Arc::new(upstream);
+            // Replay open buffers so a restarted upstream sees the same
+            // documents as the editor.
+            for doc in self.workspace.open_docs() {
+                upstream
+                    .notify(
+                        "textDocument/didOpen",
+                        json!({
+                            "textDocument": {
+                                "uri": doc.uri,
+                                "languageId": "blood",
+                                "version": doc.version.unwrap_or(0),
+                                "text": doc.text,
+                            }
+                        }),
+                    )
+                    .await;
+            }
+            *self.upstream.write().await = Some(upstream);
+        }
+    }
+
+    async fn workspace_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(root_uri) = self.root_uri.read().await.clone() {
+            if let Ok(path) = root_uri.to_file_path() {
+                roots.push(canonical_path(&path));
+            }
+        }
+        for folder in self.workspace_folders.read().await.iter() {
+            if let Ok(path) = folder.uri.to_file_path() {
+                let path = canonical_path(&path);
+                if !roots.contains(&path) {
+                    roots.push(path);
+                }
+            }
+        }
+        roots
+    }
+
+    /// Schedule a debounced whole-repository `blood check`. Diagnostics are
+    /// published for closed files only; open buffers keep the upstream
+    /// compiler's unsaved-text diagnostics. A newer schedule supersedes any
+    /// check still waiting or running.
+    async fn schedule_repo_diagnostics(&self) {
+        let generation = self.diagnostics_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let cfg = self.config.read().await.clone();
+        let roots = self.workspace_roots().await;
+        if roots.is_empty() {
+            return;
+        }
+        let client = self.client.clone();
+        let workspace = self.workspace.clone();
+        let generation_counter = self.diagnostics_generation.clone();
+        let published = self.published_repo_diagnostics.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if generation_counter.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let mut next: HashMap<Url, Vec<Diagnostic>> = if cfg.repo_diagnostics {
+                run_repo_check(&cfg.blood_bin, &roots).await
+            } else {
+                HashMap::new()
+            };
+            if generation_counter.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            next.retain(|uri, _| !workspace.is_open(uri));
+            let previous = {
+                let mut guard = published.write().await;
+                std::mem::replace(&mut *guard, next.clone())
+            };
+            for (uri, diagnostics) in &next {
+                if previous.get(uri) != Some(diagnostics) {
+                    client
+                        .publish_diagnostics(uri.clone(), diagnostics.clone(), None)
+                        .await;
+                }
+            }
+            for uri in previous.keys() {
+                if !next.contains_key(uri) && !workspace.is_open(uri) {
+                    client
+                        .publish_diagnostics(uri.clone(), Vec::new(), None)
+                        .await;
+                }
+            }
+        });
     }
 
     async fn apply_settings_value(&self, settings: &Value) {
@@ -69,6 +200,13 @@ impl BloodLanguageServer {
         }
         if let Some(enabled) = root.pointer("/codeLens/enable").and_then(Value::as_bool) {
             cfg.code_lens_enabled = enabled;
+        }
+        if let Some(enabled) = root
+            .pointer("/diagnostics/repo")
+            .and_then(Value::as_bool)
+            .or_else(|| root.pointer("/repoDiagnostics").and_then(Value::as_bool))
+        {
+            cfg.repo_diagnostics = enabled;
         }
         if let Some(th) = root
             .pointer("/inlayHints/typeHints")
@@ -98,26 +236,42 @@ impl LanguageServer for BloodLanguageServer {
                 .as_ref()
                 .and_then(|wf| wf.first().map(|f| f.uri.clone()))
         });
-        let root_path = root_uri.as_ref().and_then(|u| u.to_file_path().ok());
+        let folders = params.workspace_folders.clone().unwrap_or_default();
+        *self.root_uri.write().await = root_uri.clone();
+        *self.workspace_folders.write().await = folders.clone();
+        *self.watched_files_dynamic.write().await = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.did_change_watched_files.as_ref())
+            .and_then(|watched| watched.dynamic_registration)
+            .unwrap_or(false);
 
-        if let Some(ref path) = root_path {
-            self.workspace.index_root(path);
+        let mut indexed_roots = Vec::new();
+        if let Some(path) = root_uri.as_ref().and_then(|u| u.to_file_path().ok()) {
+            indexed_roots.push(canonical_path(&path));
         }
-
-        let cfg = self.config.read().await.clone();
-        if cfg.enable_upstream {
-            let upstream = UpstreamClient::start(
-                &cfg.blood_bin,
-                root_path.as_deref(),
-                root_uri.as_ref().map(ToString::to_string),
-                self.client.clone(),
-            )
-            .await;
-            if let Some(up) = upstream {
-                let mut guard = self.upstream.write().await;
-                *guard = Some(Arc::new(up));
+        for folder in &folders {
+            if let Ok(path) = folder.uri.to_file_path() {
+                let path = canonical_path(&path);
+                if !indexed_roots.contains(&path) {
+                    indexed_roots.push(path);
+                }
             }
         }
+        for root in &indexed_roots {
+            self.workspace.index_root(root);
+        }
+
+        {
+            let cfg = self.config.read().await.clone();
+            if cfg.enable_upstream {
+                if let Some(count) = load_std_index(&cfg.blood_bin) {
+                    info!(count, "generated std index from installed Blood toolchain");
+                }
+            }
+        }
+        self.start_upstream().await;
 
         let upstream_ver = self
             .upstream()
@@ -187,6 +341,13 @@ impl LanguageServer for BloodLanguageServer {
                 code_lens_provider: Some(CodeLensOptions {
                     resolve_provider: Some(false),
                 }),
+                workspace: Some(WorkspaceServerCapabilities {
+                    workspace_folders: Some(WorkspaceFoldersServerCapabilities {
+                        supported: Some(true),
+                        change_notifications: Some(OneOf::Left(true)),
+                    }),
+                    file_operations: None,
+                }),
                 ..Default::default()
             },
             server_info: Some(ServerInfo {
@@ -208,23 +369,117 @@ impl LanguageServer for BloodLanguageServer {
         self.client
             .log_message(MessageType::INFO, format!("blood-lsp ready in {mode}"))
             .await;
+
+        if *self.watched_files_dynamic.read().await {
+            let registration = Registration {
+                id: "blood-lsp-watched-files".to_string(),
+                method: "workspace/didChangeWatchedFiles".to_string(),
+                register_options: Some(json!({
+                    "watchers": [{
+                        "globPattern": "**/*.blood",
+                        "kind": 7
+                    }]
+                })),
+            };
+            if let Err(err) = self.client.register_capability(vec![registration]).await {
+                debug!(%err, "failed to register watched-files capability");
+            }
+        }
+
+        self.schedule_repo_diagnostics().await;
     }
 
     async fn shutdown(&self) -> Result<()> {
-        if let Some(up) = self.upstream().await {
+        self.diagnostics_generation.fetch_add(1, Ordering::SeqCst);
+        let upstream = self.upstream.write().await.take();
+        if let Some(up) = upstream {
             up.shutdown().await;
         }
         Ok(())
     }
 
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
+        let old_bin = self.config.read().await.blood_bin.clone();
         self.apply_settings_value(&params.settings).await;
+        let new_bin = self.config.read().await.blood_bin.clone();
+        if old_bin != new_bin {
+            let _ = load_std_index(&new_bin);
+            let old_upstream = self.upstream.write().await.take();
+            if let Some(upstream) = old_upstream {
+                upstream.shutdown().await;
+            }
+            self.start_upstream().await;
+        }
+        self.schedule_repo_diagnostics().await;
+    }
+
+    async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
+        {
+            let mut folders = self.workspace_folders.write().await;
+            for removed in &params.event.removed {
+                let removed_uri = canonical_uri(&removed.uri);
+                folders.retain(|folder| canonical_uri(&folder.uri) != removed_uri);
+            }
+            for added in &params.event.added {
+                let added_uri = canonical_uri(&added.uri);
+                if !folders
+                    .iter()
+                    .any(|folder| canonical_uri(&folder.uri) == added_uri)
+                {
+                    folders.push(added.clone());
+                }
+            }
+        }
+        for removed in &params.event.removed {
+            if let Ok(path) = removed.uri.to_file_path() {
+                self.workspace.remove_root(&path);
+            }
+        }
+        for added in &params.event.added {
+            if let Ok(path) = added.uri.to_file_path() {
+                self.workspace.index_root(&path);
+            }
+        }
+        if let Some(up) = self.upstream().await {
+            up.notify(
+                "workspace/didChangeWorkspaceFolders",
+                serde_json::to_value(&params).unwrap_or(Value::Null),
+            )
+            .await;
+        }
+        self.schedule_repo_diagnostics().await;
+    }
+
+    async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        for change in &params.changes {
+            self.workspace
+                .refresh_external(&change.uri, change.typ == FileChangeType::DELETED);
+        }
+        if let Some(up) = self.upstream().await {
+            up.notify(
+                "workspace/didChangeWatchedFiles",
+                serde_json::to_value(&params).unwrap_or(Value::Null),
+            )
+            .await;
+        }
+        self.schedule_repo_diagnostics().await;
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let td = params.text_document;
         self.workspace
             .open_doc(td.uri.clone(), td.text.clone(), td.version);
+        if self
+            .published_repo_diagnostics
+            .write()
+            .await
+            .remove(&canonical_uri(&td.uri))
+            .is_some()
+        {
+            self.client
+                .publish_diagnostics(td.uri.clone(), Vec::new(), None)
+                .await;
+        }
 
         if let Some(up) = self.upstream().await {
             up.notify(
@@ -243,26 +498,29 @@ impl LanguageServer for BloodLanguageServer {
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        if let Some(change) = params.content_changes.into_iter().last() {
-            let uri = params.text_document.uri;
-            let version = params.text_document.version;
-            self.workspace
-                .update_doc(&uri, change.text.clone(), version);
+        let uri = params.text_document.uri;
+        let version = params.text_document.version;
+        let Some(text) = self
+            .workspace
+            .apply_changes(&uri, &params.content_changes, version)
+        else {
+            return;
+        };
 
-            if let Some(up) = self.upstream().await {
-                up.notify(
-                    "textDocument/didChange",
-                    json!({
-                        "textDocument": { "uri": uri, "version": version },
-                        "contentChanges": [{ "text": change.text }],
-                    }),
-                )
-                .await;
-            }
+        if let Some(up) = self.upstream().await {
+            up.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": uri, "version": version },
+                    "contentChanges": [{ "text": text }],
+                }),
+            )
+            .await;
         }
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        self.schedule_repo_diagnostics().await;
         if let Some(up) = self.upstream().await {
             up.notify(
                 "textDocument/didSave",
@@ -283,6 +541,8 @@ impl LanguageServer for BloodLanguageServer {
             )
             .await;
         }
+        // The closed file now belongs to repo diagnostics again.
+        self.schedule_repo_diagnostics().await;
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
@@ -384,7 +644,11 @@ impl LanguageServer for BloodLanguageServer {
         let Some(doc) = self.workspace.get(uri) else {
             return Ok(None);
         };
-        Ok(Some(navigation::provide_document_highlights(&doc, pos)))
+        Ok(Some(navigation::provide_document_highlights(
+            &self.workspace,
+            &doc,
+            pos,
+        )))
     }
 
     async fn document_symbol(
@@ -504,7 +768,7 @@ impl LanguageServer for BloodLanguageServer {
         let Some(doc) = self.workspace.get(&params.text_document.uri) else {
             return Ok(None);
         };
-        let actions = code_action::provide_code_actions(&doc, &params);
+        let actions = code_action::provide_code_actions(&self.workspace, &doc, &params);
         debug!(count = actions.len(), "computed code actions");
         Ok(Some(actions))
     }
@@ -516,7 +780,11 @@ impl LanguageServer for BloodLanguageServer {
         let Some(doc) = self.workspace.get(&params.text_document.uri) else {
             return Ok(None);
         };
-        Ok(rename::prepare_rename(&doc, params.position))
+        Ok(rename::prepare_rename(
+            &self.workspace,
+            &doc,
+            params.position,
+        ))
     }
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {

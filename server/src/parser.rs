@@ -74,6 +74,8 @@ pub struct ParamDecl {
     pub ty: String,
     pub start: usize,
     pub end: usize,
+    pub name_start: usize,
+    pub name_end: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +87,8 @@ pub struct FieldDecl {
     pub doc: Option<String>,
     pub start: usize,
     pub end: usize,
+    pub name_start: usize,
+    pub name_end: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +98,8 @@ pub struct VariantDecl {
     pub doc: Option<String>,
     pub start: usize,
     pub end: usize,
+    pub name_start: usize,
+    pub name_end: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +122,36 @@ pub struct Decl {
     pub end: usize,
     pub name_start: usize,
     pub name_end: usize,
+}
+
+impl Decl {
+    /// Number of leading parameters supplied by dot-call receiver syntax.
+    ///
+    /// Blood methods declare the receiver explicitly (`fn Point.norm(p: Point)`),
+    /// but associated functions do not (`fn Point.new(x: i64, y: i64)`), and
+    /// trait/service operations may have no receiver parameter at all. Only a
+    /// first parameter whose type is the receiver type (or `Self`) is implicit
+    /// at a dot call.
+    pub fn implicit_receiver_params(&self) -> usize {
+        if self.kind != DeclKind::Method {
+            return 0;
+        }
+        let Some(receiver) = self.receiver_type.as_deref() else {
+            return 0;
+        };
+        let Some(first) = self.params.first() else {
+            return 0;
+        };
+        let ty = first.ty.trim();
+        let ty = ty.strip_prefix("view ").unwrap_or(ty).trim();
+        let ty = ty.split('<').next().unwrap_or(ty).trim();
+        let ty = ty.rsplit('.').next().unwrap_or(ty).trim();
+        usize::from(ty == receiver || ty == "Self")
+    }
+
+    pub fn callable_params(&self) -> &[ParamDecl] {
+        &self.params[self.implicit_receiver_params()..]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +193,9 @@ pub struct IdentOccurrence {
     pub end: usize,
     pub is_write: bool,
     pub is_member: bool,
+    /// Dot-qualified receiver chain before this identifier, when it is made
+    /// only of identifiers (`std.sys.Fs` in `std.sys.Fs.read_text`).
+    pub receiver: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -242,10 +281,14 @@ pub fn is_scalar_type(s: &str) -> bool {
 }
 
 pub fn tokenize(src: &str) -> Vec<Token> {
+    tokenize_range(src, 0, src.len())
+}
+
+fn tokenize_range(src: &str, range_start: usize, range_end: usize) -> Vec<Token> {
     let mut tokens = Vec::new();
     let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
+    let len = range_end.min(bytes.len());
+    let mut i = range_start;
 
     while i < len {
         let b = bytes[i];
@@ -334,31 +377,31 @@ pub fn tokenize(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // Block strings `"""..."""` or regular strings `"..."`
+        // Block strings `"""..."""` or regular strings `"..."`, including
+        // interpolation. Interpolated expressions are tokenized as code so
+        // occurrences, calls, rename, and semantic tokens see them.
         if b == b'"' {
             let start = i;
-            if i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-                i += 3;
-                while i + 2 < len {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(len);
-                        continue;
-                    }
-                    if bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-                        i += 3;
-                        break;
-                    }
-                    i += 1;
-                }
-            } else {
-                i = scan_quoted_string(bytes, i);
-            }
-            tokens.push(Token {
-                kind: TokenKind::String,
-                start,
-                end: i,
-                text: src[start..i].to_string(),
-            });
+            let (end, content_start, content_end) =
+                if i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                    let end = scan_block_string(bytes, i);
+                    let content_end = if end >= start + 6 && &src[end - 3..end] == "\"\"\"" {
+                        end - 3
+                    } else {
+                        end
+                    };
+                    (end, start + 3, content_end)
+                } else {
+                    let end = scan_quoted_string(bytes, i);
+                    let content_end = if end > start + 1 && bytes[end - 1] == b'"' {
+                        end - 1
+                    } else {
+                        end
+                    };
+                    (end, start + 1, content_end)
+                };
+            push_string_tokens(&mut tokens, src, start, end, content_start, content_end);
+            i = end;
             continue;
         }
 
@@ -539,6 +582,10 @@ fn scan_quoted_string(bytes: &[u8], start_quote: usize) -> usize {
             i = (i + 2).min(len);
             continue;
         }
+        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+            i = scan_interpolation(bytes, i);
+            continue;
+        }
         if bytes[i] == b'"' {
             return i + 1;
         }
@@ -548,6 +595,143 @@ fn scan_quoted_string(bytes: &[u8], start_quote: usize) -> usize {
         i += 1;
     }
     len
+}
+
+fn scan_block_string(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start + 3;
+    while i < len {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(len);
+            continue;
+        }
+        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+            i = scan_interpolation(bytes, i);
+            continue;
+        }
+        if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+            return i + 3;
+        }
+        i += 1;
+    }
+    len
+}
+
+/// Scan `${ ... }` starting at `$`, honouring nested braces, strings, and
+/// comments. Returns the offset just after the matching `}`.
+fn scan_interpolation(bytes: &[u8], dollar: usize) -> usize {
+    let len = bytes.len();
+    let mut i = dollar + 2;
+    let mut depth = 1i32;
+    while i < len {
+        match bytes[i] {
+            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                if i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                    i = scan_block_string(bytes, i);
+                } else {
+                    i = scan_quoted_string(bytes, i);
+                }
+            }
+            b'\'' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                        continue;
+                    }
+                    if bytes[i] == b'\'' || bytes[i] == b'\n' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    len
+}
+
+fn push_string_tokens(
+    tokens: &mut Vec<Token>,
+    src: &str,
+    start: usize,
+    end: usize,
+    content_start: usize,
+    content_end: usize,
+) {
+    let bytes = src.as_bytes();
+    let mut segment_start = start;
+    let mut i = content_start;
+    while i < content_end {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(content_end);
+            continue;
+        }
+        if bytes[i] == b'$' && i + 1 < content_end && bytes[i + 1] == b'{' {
+            let interp_end = scan_interpolation(bytes, i).min(end);
+            let inner_start = i + 2;
+            let inner_end = interp_end.saturating_sub(1);
+            if segment_start < inner_start {
+                tokens.push(Token {
+                    kind: TokenKind::String,
+                    start: segment_start,
+                    end: inner_start,
+                    text: src[segment_start..inner_start].to_string(),
+                });
+            }
+            if inner_end > inner_start {
+                tokens.extend(tokenize_range(src, inner_start, inner_end));
+            }
+            segment_start = inner_end;
+            i = interp_end;
+            continue;
+        }
+        if bytes[i] == b'$' && i + 1 < content_end && is_ident_start_byte(bytes[i + 1]) {
+            let ident_start = i + 1;
+            let mut ident_end = ident_start + 1;
+            while ident_end < content_end && is_ident_continue_byte(bytes[ident_end]) {
+                ident_end += 1;
+            }
+            if segment_start < ident_start {
+                tokens.push(Token {
+                    kind: TokenKind::String,
+                    start: segment_start,
+                    end: ident_start,
+                    text: src[segment_start..ident_start].to_string(),
+                });
+            }
+            tokens.extend(tokenize_range(src, ident_start, ident_end));
+            segment_start = ident_end;
+            i = ident_end;
+            continue;
+        }
+        i += 1;
+    }
+    if segment_start < end {
+        tokens.push(Token {
+            kind: TokenKind::String,
+            start: segment_start,
+            end,
+            text: src[segment_start..end].to_string(),
+        });
+    }
 }
 
 fn scan_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
@@ -607,7 +791,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
     // Walk top-level & impl-level declarations
     let mut ci = 0usize;
     let mut brace_depth = 0i32;
-    let mut impl_stack: Vec<(i32, String)> = Vec::new();
+    let mut decl_block_stack: Vec<(i32, String)> = Vec::new();
     let mut scope_stack: Vec<(usize, usize)> = vec![(0, src.len())];
 
     while ci < code_indices.len() {
@@ -615,6 +799,11 @@ pub fn parse_document(src: &str) -> ParsedDoc {
         let tok = &tokens[ti];
 
         if tok.text == "{" {
+            if brace_depth > 0 {
+                for binding in parse_closure_bindings(&tokens, &code_indices, &brace_matches, ci) {
+                    push_local(&mut locals, binding);
+                }
+            }
             brace_depth += 1;
             if let Some(&close_ci) = brace_matches.get(&ci) {
                 let close_ti = code_indices[close_ci];
@@ -628,8 +817,11 @@ pub fn parse_document(src: &str) -> ParsedDoc {
             if scope_stack.len() > 1 {
                 scope_stack.pop();
             }
-            while impl_stack.last().is_some_and(|(d, _)| *d > brace_depth) {
-                impl_stack.pop();
+            while decl_block_stack
+                .last()
+                .is_some_and(|(d, _)| *d > brace_depth)
+            {
+                decl_block_stack.pop();
             }
             ci += 1;
             continue;
@@ -664,44 +856,58 @@ pub fn parse_document(src: &str) -> ParsedDoc {
             continue;
         }
 
-        // Check for top-level or impl-member declarations
-        let in_impl = impl_stack.last().is_some_and(|(d, _)| *d == brace_depth);
-        if brace_depth == 0 || in_impl {
+        // Check for top-level or block-member declarations
+        let in_decl_block = decl_block_stack
+            .last()
+            .is_some_and(|(d, _)| *d == brace_depth);
+        if brace_depth == 0 || in_decl_block {
             let decl_start_ci = ci;
             let mut j = ci;
 
-            // Skip leading attributes `@derive(...)`
-            while j < code_indices.len() && tokens[code_indices[j]].kind == TokenKind::Attribute {
-                j += 1;
-                if j < code_indices.len() && tokens[code_indices[j]].text == "(" {
-                    j = skip_balanced(&tokens, &code_indices, j, "(", ")");
-                }
-            }
-
-            // Optional visibility `pub` / `priv`
+            // Skip leading attributes, including qualified forms such as
+            // `@std.Json(omit_empty)`, plus visibility/modifiers in either order.
             let mut visibility = None;
-            if j < code_indices.len()
-                && matches!(tokens[code_indices[j]].text.as_str(), "pub" | "priv")
-            {
-                visibility = Some(tokens[code_indices[j]].text.clone());
-                j += 1;
-            }
-
-            // Optional modifiers (`linear`, `shareable`, `extern`, `default`)
-            while j < code_indices.len()
-                && matches!(
-                    tokens[code_indices[j]].text.as_str(),
-                    "linear" | "shareable" | "extern" | "default"
-                )
-            {
-                j += 1;
+            loop {
+                if j < code_indices.len() && tokens[code_indices[j]].kind == TokenKind::Attribute {
+                    j += 1;
+                    while j + 1 < code_indices.len()
+                        && tokens[code_indices[j]].text == "."
+                        && matches!(
+                            tokens[code_indices[j + 1]].kind,
+                            TokenKind::Ident | TokenKind::RawIdent | TokenKind::Keyword
+                        )
+                    {
+                        j += 2;
+                    }
+                    if j < code_indices.len() && tokens[code_indices[j]].text == "(" {
+                        j = skip_balanced(&tokens, &code_indices, j, "(", ")");
+                    }
+                    continue;
+                }
+                if j < code_indices.len()
+                    && matches!(tokens[code_indices[j]].text.as_str(), "pub" | "priv")
+                {
+                    visibility = Some(tokens[code_indices[j]].text.clone());
+                    j += 1;
+                    continue;
+                }
+                if j < code_indices.len()
+                    && matches!(
+                        tokens[code_indices[j]].text.as_str(),
+                        "linear" | "shareable" | "extern" | "default"
+                    )
+                {
+                    j += 1;
+                    continue;
+                }
+                break;
             }
 
             if j < code_indices.len() {
                 let kw = tokens[code_indices[j]].text.as_str();
                 let doc = collect_preceding_doc(&tokens, code_indices[decl_start_ci]);
                 let start_byte = tokens[code_indices[decl_start_ci]].start;
-                let current_impl_ty = impl_stack.last().map(|(_, ty)| ty.clone());
+                let current_block_ty = decl_block_stack.last().map(|(_, ty)| ty.clone());
 
                 match kw {
                     "fn" => {
@@ -715,7 +921,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                             visibility,
                             doc,
                             namespace.clone(),
-                            current_impl_ty,
+                            current_block_ty,
                         ) {
                             decls.push(decl);
                             // Step into body to collect locals and calls rather than jumping past it
@@ -757,27 +963,37 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                             continue;
                         }
                     }
-                    "trait" | "service" | "layer" | "bundle" => {
+                    "trait" | "service" | "layer" | "bundle" if brace_depth == 0 => {
                         let kind = match kw {
                             "trait" => DeclKind::Trait,
                             "service" => DeclKind::Service,
                             "layer" => DeclKind::Layer,
                             _ => DeclKind::Bundle,
                         };
-                        if let Some((decl, next_ci)) = parse_simple_named_block_decl(
-                            src,
-                            &tokens,
-                            &code_indices,
-                            &brace_matches,
-                            j,
-                            start_byte,
-                            kind,
-                            visibility,
-                            doc,
-                            namespace.clone(),
-                        ) {
+                        if let Some((decl, receiver_ty, open_brace_ci, next_ci)) =
+                            parse_simple_named_block_decl(
+                                src,
+                                &tokens,
+                                &code_indices,
+                                &brace_matches,
+                                j,
+                                start_byte,
+                                kind,
+                                visibility,
+                                doc,
+                                namespace.clone(),
+                            )
+                        {
                             decls.push(decl);
-                            ci = next_ci;
+                            if let Some(open_ci) = open_brace_ci {
+                                // Methods and associated items inside trait,
+                                // service, and layer blocks are declarations
+                                // too, just like methods inside `impl`.
+                                decl_block_stack.push((brace_depth + 1, receiver_ty));
+                                ci = open_ci;
+                            } else {
+                                ci = next_ci;
+                            }
                             continue;
                         }
                     }
@@ -794,7 +1010,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                         ) {
                             decls.push(decl);
                             if let Some(open_ci) = open_brace_ci {
-                                impl_stack.push((brace_depth + 1, target_ty));
+                                decl_block_stack.push((brace_depth + 1, target_ty));
                                 ci = open_ci;
                                 continue;
                             }
@@ -845,7 +1061,8 @@ pub fn parse_document(src: &str) -> ParsedDoc {
             }
         }
 
-        // Local `let` bindings inside function / test bodies
+        // Local bindings inside function / test bodies: `let`, patterns,
+        // `for`, closures, `match` arms, and `if x is Pattern`.
         if brace_depth > 0 && tok.kind == TokenKind::Keyword && tok.text == "let" {
             if let Some(binding) = parse_let_binding(
                 src,
@@ -854,7 +1071,31 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                 ci,
                 *scope_stack.last().unwrap(),
             ) {
-                locals.push(binding);
+                push_local(&mut locals, binding);
+            } else {
+                for binding in parse_let_pattern_bindings(
+                    &tokens,
+                    &code_indices,
+                    ci,
+                    *scope_stack.last().unwrap(),
+                ) {
+                    push_local(&mut locals, binding);
+                }
+            }
+        }
+        if brace_depth > 0 && tok.kind == TokenKind::Keyword && tok.text == "for" {
+            for binding in parse_for_bindings(&tokens, &code_indices, &brace_matches, ci) {
+                push_local(&mut locals, binding);
+            }
+        }
+        if brace_depth > 0 && tok.kind == TokenKind::Keyword && tok.text == "match" {
+            for binding in parse_match_bindings(&tokens, &code_indices, &brace_matches, ci) {
+                push_local(&mut locals, binding);
+            }
+        }
+        if brace_depth > 0 && tok.kind == TokenKind::Keyword && tok.text == "if" {
+            for binding in parse_if_is_bindings(&tokens, &code_indices, &brace_matches, ci) {
+                push_local(&mut locals, binding);
             }
         }
 
@@ -1079,34 +1320,56 @@ fn parse_fn_decl(
     visibility: Option<String>,
     doc: Option<String>,
     namespace: Option<String>,
-    current_impl_ty: Option<String>,
+    current_block_ty: Option<String>,
 ) -> Option<(Decl, usize)> {
     let mut j = fn_ci + 1;
     if j >= code_indices.len() {
         return None;
     }
 
-    // Handle `fn name(...)` or Blood method syntax `fn Type.method(...)`
-    let first_tok = &tokens[code_indices[j]];
-    if !matches!(
-        first_tok.kind,
-        TokenKind::Ident | TokenKind::RawIdent | TokenKind::TypeBuiltin
-    ) {
-        return None;
-    }
-    let mut receiver_type = current_impl_ty;
-    let mut name_tok = first_tok;
-    j += 1;
-    if j + 1 < code_indices.len() && tokens[code_indices[j]].text == "." {
-        receiver_type = Some(first_tok.text.clone());
+    // Handle `fn name(...)`, `fn Type.method(...)`, qualified receivers such
+    // as `fn std.Point.norm(...)`, and generic receivers (`fn Vec<T>.push(...)`).
+    let mut receiver_type = current_block_ty;
+    let mut segments = Vec::new();
+    loop {
+        if j >= code_indices.len() {
+            return None;
+        }
+        let segment = &tokens[code_indices[j]];
+        if !matches!(
+            segment.kind,
+            TokenKind::Ident | TokenKind::RawIdent | TokenKind::TypeBuiltin | TokenKind::Keyword
+        ) {
+            return None;
+        }
+        segments.push(segment);
         j += 1;
-        name_tok = &tokens[code_indices[j]];
-        j += 1;
-    }
 
-    // Optional generic params `<T, U>`
-    if j < code_indices.len() && tokens[code_indices[j]].text == "<" {
-        j = skip_balanced(tokens, code_indices, j, "<", ">");
+        // Generic arguments/parameters may follow any path segment. Whether
+        // they belong to the receiver or the function is settled by whether a
+        // dot follows them.
+        if j < code_indices.len() && tokens[code_indices[j]].text == "<" {
+            j = skip_balanced(tokens, code_indices, j, "<", ">");
+        }
+
+        if j + 1 < code_indices.len()
+            && tokens[code_indices[j]].text == "."
+            && matches!(
+                tokens[code_indices[j + 1]].kind,
+                TokenKind::Ident
+                    | TokenKind::RawIdent
+                    | TokenKind::TypeBuiltin
+                    | TokenKind::Keyword
+            )
+        {
+            j += 1;
+            continue;
+        }
+        break;
+    }
+    let name_tok = segments.last().copied()?;
+    if segments.len() > 1 {
+        receiver_type = Some(segments[segments.len() - 2].text.clone());
     }
 
     // Parameter list `(...)`
@@ -1132,8 +1395,19 @@ fn parse_fn_decl(
 
     while k < code_indices.len() {
         let t = &tokens[code_indices[k]];
+        // `-> view str from { a }`: the brace list is an origin ceiling, not
+        // the function body.
+        if t.text == "from" && k + 1 < code_indices.len() && tokens[code_indices[k + 1]].text == "{"
+        {
+            k = skip_balanced(tokens, code_indices, k + 1, "{", "}");
+            continue;
+        }
         if t.text == "{" {
             body_open_ci = Some(k);
+            break;
+        }
+        if t.text == "}" {
+            // Bodiless trait/service signature at the end of its block.
             break;
         }
         if t.text == ";" {
@@ -1158,7 +1432,17 @@ fn parse_fn_decl(
                     && paren == 0
                     && matches!(
                         rt.as_str(),
-                        "{" | ";" | "needs" | "fails" | "requires" | "ensures" | "where"
+                        "{" | ";"
+                            | "needs"
+                            | "fails"
+                            | "requires"
+                            | "ensures"
+                            | "where"
+                            | "from"
+                            | "fn"
+                            | "pub"
+                            | "priv"
+                            | "}"
                     )
                 {
                     break;
@@ -1337,6 +1621,8 @@ fn parse_params(
             ty,
             start: param_start,
             end: param_end,
+            name_start: name_tok.start,
+            name_end: name_tok.end,
         });
     }
 
@@ -1425,9 +1711,29 @@ fn parse_struct_fields(
         let field_start_ci = i;
         let doc = collect_preceding_doc(tokens, code_indices[field_start_ci]);
         let mut visibility = None;
-        if matches!(tokens[code_indices[i]].text.as_str(), "pub" | "priv") {
-            visibility = Some(tokens[code_indices[i]].text.clone());
-            i += 1;
+        loop {
+            if i < end_ci && tokens[code_indices[i]].kind == TokenKind::Attribute {
+                i += 1;
+                while i + 1 < end_ci
+                    && tokens[code_indices[i]].text == "."
+                    && matches!(
+                        tokens[code_indices[i + 1]].kind,
+                        TokenKind::Ident | TokenKind::RawIdent | TokenKind::Keyword
+                    )
+                {
+                    i += 2;
+                }
+                if i < end_ci && tokens[code_indices[i]].text == "(" {
+                    i = skip_balanced(tokens, code_indices, i, "(", ")").min(end_ci);
+                }
+                continue;
+            }
+            if i < end_ci && matches!(tokens[code_indices[i]].text.as_str(), "pub" | "priv") {
+                visibility = Some(tokens[code_indices[i]].text.clone());
+                i += 1;
+                continue;
+            }
+            break;
         }
         if i >= end_ci {
             break;
@@ -1498,6 +1804,8 @@ fn parse_struct_fields(
             doc,
             start: tokens[code_indices[field_start_ci]].start,
             end,
+            name_start: name_tok.start,
+            name_end: name_tok.end,
         });
     }
     fields
@@ -1564,6 +1872,8 @@ fn parse_enum_decl(
                     doc: v_doc,
                     start: v_start,
                     end: v_end,
+                    name_start: v_tok.start,
+                    name_end: v_tok.end,
                 });
             }
             next_ci = close_ci + 1;
@@ -1613,37 +1923,113 @@ fn parse_simple_named_block_decl(
     visibility: Option<String>,
     doc: Option<String>,
     namespace: Option<String>,
-) -> Option<(Decl, usize)> {
+) -> Option<(Decl, String, Option<usize>, usize)> {
     let name_ci = kw_ci + 1;
     if name_ci >= code_indices.len() {
         return None;
     }
-    let name_tok = &tokens[code_indices[name_ci]];
-    let mut k = name_ci + 1;
-    while k < code_indices.len() && tokens[code_indices[k]].text != "{" {
-        if is_decl_starter(&tokens[code_indices[k]].text) && k > name_ci + 1 {
+
+    // Names may be qualified (`layer Limit.Capped(...) : Limit`).
+    let mut name_parts = Vec::new();
+    let mut name_tok;
+    let mut k = name_ci;
+    loop {
+        let tok = &tokens[code_indices[k]];
+        if !matches!(
+            tok.kind,
+            TokenKind::Ident | TokenKind::RawIdent | TokenKind::Keyword | TokenKind::TypeBuiltin
+        ) {
+            return None;
+        }
+        name_parts.push(tok.text.clone());
+        name_tok = tok;
+        k += 1;
+        if k + 1 < code_indices.len()
+            && tokens[code_indices[k]].text == "."
+            && matches!(
+                tokens[code_indices[k + 1]].kind,
+                TokenKind::Ident | TokenKind::RawIdent | TokenKind::Keyword
+            )
+        {
+            k += 1;
+            continue;
+        }
+        break;
+    }
+    let decl_name = name_parts.join(".");
+
+    let mut receiver_ty = name_parts.last().cloned().unwrap_or_default();
+
+    // Scan the rest of the header. Parenthesised layer parameters may contain
+    // struct literals, so only a brace outside parentheses can open the body.
+    // A bundle body is a set literal (`bundle B = { A, C }`), not a decl block.
+    let mut paren_depth = 0i32;
+    let mut saw_equals = false;
+    let mut colon_ci = None;
+    while k < code_indices.len() {
+        let text = tokens[code_indices[k]].text.as_str();
+        match text {
+            "(" => paren_depth += 1,
+            ")" => paren_depth = (paren_depth - 1).max(0),
+            "=" if paren_depth == 0 => saw_equals = true,
+            ":" if paren_depth == 0 && colon_ci.is_none() => colon_ci = Some(k),
+            "{" if paren_depth == 0 => break,
+            _ => {}
+        }
+        if paren_depth == 0 && k > name_ci + 1 && is_decl_starter(text) {
             break;
         }
         k += 1;
     }
+
+    // For a layer, methods implement the service after the colon.
+    if kind == DeclKind::Layer {
+        if let Some(colon) = colon_ci {
+            let mut service_parts = Vec::new();
+            let mut i = colon + 1;
+            while i < code_indices.len() {
+                let tok = &tokens[code_indices[i]];
+                if matches!(
+                    tok.kind,
+                    TokenKind::Ident | TokenKind::RawIdent | TokenKind::Keyword
+                ) {
+                    service_parts.push(tok.text.clone());
+                    i += 1;
+                    if i < code_indices.len() && tokens[code_indices[i]].text == "." {
+                        i += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if let Some(service) = service_parts.last() {
+                receiver_ty = service.clone();
+            }
+        }
+    }
+
     let mut end_byte = name_tok.end;
     let sig_end;
-    let next_ci;
+    let open_brace_ci;
     if k < code_indices.len() && tokens[code_indices[k]].text == "{" {
         sig_end = tokens[code_indices[k]].start;
         end_byte = brace_matches
             .get(&k)
             .map(|&c| tokens[code_indices[c]].end)
             .unwrap_or(sig_end);
-        next_ci = k;
+        open_brace_ci = if kind == DeclKind::Bundle || saw_equals {
+            None
+        } else {
+            Some(k)
+        };
     } else {
         sig_end = tokens[code_indices[k.saturating_sub(1)]].end;
-        next_ci = k;
+        open_brace_ci = None;
     }
 
     Some((
         Decl {
-            name: name_tok.text.clone(),
+            name: decl_name,
             receiver_type: None,
             namespace,
             kind,
@@ -1661,7 +2047,9 @@ fn parse_simple_named_block_decl(
             name_start: name_tok.start,
             name_end: name_tok.end,
         },
-        next_ci,
+        receiver_ty,
+        open_brace_ci,
+        k,
     ))
 }
 
@@ -1928,6 +2316,348 @@ fn parse_let_binding(
     })
 }
 
+fn push_local(locals: &mut Vec<LocalBinding>, binding: LocalBinding) {
+    if !locals.iter().any(|l| {
+        l.name_start == binding.name_start
+            && l.scope_start == binding.scope_start
+            && l.scope_end == binding.scope_end
+    }) {
+        locals.push(binding);
+    }
+}
+
+fn pattern_bindings(
+    tokens: &[Token],
+    code_indices: &[usize],
+    start_ci: usize,
+    end_ci: usize,
+    scope: (usize, usize),
+    decl_start: usize,
+) -> Vec<LocalBinding> {
+    let mut out = Vec::new();
+    for ci in start_ci..end_ci.min(code_indices.len()) {
+        let tok = &tokens[code_indices[ci]];
+        if !matches!(tok.kind, TokenKind::Ident | TokenKind::RawIdent) {
+            continue;
+        }
+        let name = tok.text.trim_start_matches("r#");
+        if name == "_"
+            || !name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        {
+            continue;
+        }
+        let prev = ci
+            .checked_sub(1)
+            .map(|p| tokens[code_indices[p]].text.as_str());
+        let next = code_indices.get(ci + 1).map(|&n| tokens[n].text.as_str());
+        // `.Variant` segments and struct-pattern field labels are not bindings;
+        // shorthand fields (`Point { x, y }`) are.
+        if prev == Some(".") || next == Some(":") {
+            continue;
+        }
+        out.push(LocalBinding {
+            name: tok.text.clone(),
+            explicit_type: None,
+            inferred_type: None,
+            rhs_expr: String::new(),
+            start: decl_start,
+            end: tok.end,
+            name_start: tok.start,
+            name_end: tok.end,
+            scope_start: scope.0,
+            scope_end: scope.1,
+        });
+    }
+    out
+}
+
+fn find_body_brace(tokens: &[Token], code_indices: &[usize], start_ci: usize) -> Option<usize> {
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    for ci in start_ci..code_indices.len() {
+        match tokens[code_indices[ci]].text.as_str() {
+            "(" => paren_depth += 1,
+            ")" => paren_depth = (paren_depth - 1).max(0),
+            "[" => bracket_depth += 1,
+            "]" => bracket_depth = (bracket_depth - 1).max(0),
+            "{" if paren_depth == 0 && bracket_depth == 0 => return Some(ci),
+            ";" if paren_depth == 0 && bracket_depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn brace_scope(
+    tokens: &[Token],
+    code_indices: &[usize],
+    brace_matches: &std::collections::HashMap<usize, usize>,
+    open_ci: usize,
+) -> (usize, usize) {
+    let start = tokens[code_indices[open_ci]].start;
+    let end = brace_matches
+        .get(&open_ci)
+        .map(|&close_ci| tokens[code_indices[close_ci]].end)
+        .unwrap_or(start);
+    (start, end)
+}
+
+fn parse_let_pattern_bindings(
+    tokens: &[Token],
+    code_indices: &[usize],
+    let_ci: usize,
+    scope: (usize, usize),
+) -> Vec<LocalBinding> {
+    let mut end = let_ci + 1;
+    let mut depth = 0i32;
+    while end < code_indices.len() {
+        let text = tokens[code_indices[end]].text.as_str();
+        match text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = (depth - 1).max(0),
+            "=" | "else" if depth == 0 => break,
+            ";" if depth == 0 => break,
+            _ => {}
+        }
+        end += 1;
+    }
+    pattern_bindings(
+        tokens,
+        code_indices,
+        let_ci + 1,
+        end,
+        scope,
+        tokens[code_indices[let_ci]].start,
+    )
+}
+
+fn parse_for_bindings(
+    tokens: &[Token],
+    code_indices: &[usize],
+    brace_matches: &std::collections::HashMap<usize, usize>,
+    for_ci: usize,
+) -> Vec<LocalBinding> {
+    let mut in_ci = None;
+    let mut depth = 0i32;
+    for ci in for_ci + 1..code_indices.len() {
+        let text = tokens[code_indices[ci]].text.as_str();
+        match text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = (depth - 1).max(0),
+            "in" if depth == 0 => {
+                in_ci = Some(ci);
+                break;
+            }
+            ";" if depth == 0 => break,
+            _ => {}
+        }
+    }
+    let Some(in_ci) = in_ci else {
+        return Vec::new();
+    };
+    let Some(body_ci) = find_body_brace(tokens, code_indices, in_ci + 1) else {
+        return Vec::new();
+    };
+    pattern_bindings(
+        tokens,
+        code_indices,
+        for_ci + 1,
+        in_ci,
+        brace_scope(tokens, code_indices, brace_matches, body_ci),
+        tokens[code_indices[for_ci]].start,
+    )
+}
+
+fn parse_closure_bindings(
+    tokens: &[Token],
+    code_indices: &[usize],
+    brace_matches: &std::collections::HashMap<usize, usize>,
+    open_ci: usize,
+) -> Vec<LocalBinding> {
+    let Some(&close_ci) = brace_matches.get(&open_ci) else {
+        return Vec::new();
+    };
+    let mut depth = 0i32;
+    let mut arrow_ci = None;
+    for ci in open_ci + 1..close_ci {
+        let text = tokens[code_indices[ci]].text.as_str();
+        match text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = (depth - 1).max(0),
+            "=>" if depth == 0 => {
+                arrow_ci = Some(ci);
+                break;
+            }
+            ";" if depth == 0 => break,
+            _ => {}
+        }
+    }
+    let Some(arrow_ci) = arrow_ci else {
+        return Vec::new();
+    };
+    // Closure headers contain parameters, not arbitrary expressions. Reject
+    // headers with operators/calls so match arms and blocks are handled by
+    // their own, narrower scopes where possible.
+    let header = &code_indices[open_ci + 1..arrow_ci];
+    if header.iter().any(|&ti| {
+        matches!(
+            tokens[ti].text.as_str(),
+            "." | "?"
+                | "!"
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "%"
+                | "="
+                | "=="
+                | "!="
+                | "<"
+                | ">"
+                | "&&"
+                | "||"
+        )
+    }) {
+        return Vec::new();
+    }
+    // In a typed parameter (`x: Point`), only the name before the colon binds.
+    let mut bindings = Vec::new();
+    let mut segment_start = open_ci + 1;
+    for ci in open_ci + 1..=arrow_ci {
+        if ci == arrow_ci || tokens[code_indices[ci]].text == "," {
+            let mut name_ci = segment_start;
+            while name_ci < ci
+                && matches!(
+                    tokens[code_indices[name_ci]].text.as_str(),
+                    "mut" | "move" | "view" | "("
+                )
+            {
+                name_ci += 1;
+            }
+            if name_ci < ci {
+                bindings.extend(pattern_bindings(
+                    tokens,
+                    code_indices,
+                    name_ci,
+                    name_ci + 1,
+                    brace_scope(tokens, code_indices, brace_matches, open_ci),
+                    tokens[code_indices[open_ci]].start,
+                ));
+            }
+            segment_start = ci + 1;
+        }
+    }
+    bindings
+}
+
+fn parse_match_bindings(
+    tokens: &[Token],
+    code_indices: &[usize],
+    brace_matches: &std::collections::HashMap<usize, usize>,
+    match_ci: usize,
+) -> Vec<LocalBinding> {
+    let Some(body_ci) = find_body_brace(tokens, code_indices, match_ci + 1) else {
+        return Vec::new();
+    };
+    let Some(&close_ci) = brace_matches.get(&body_ci) else {
+        return Vec::new();
+    };
+
+    let mut bindings = Vec::new();
+    let mut arm_start = body_ci + 1;
+    let mut ci = arm_start;
+    let mut depth = 0i32;
+    while ci < close_ci {
+        let text = tokens[code_indices[ci]].text.as_str();
+        match text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = (depth - 1).max(0),
+            "=>" if depth == 0 => {
+                // The arm runs to the next top-level comma or the match end.
+                let mut arm_end = ci + 1;
+                let mut arm_depth = 0i32;
+                while arm_end < close_ci {
+                    let arm_text = tokens[code_indices[arm_end]].text.as_str();
+                    match arm_text {
+                        "(" | "[" | "{" => arm_depth += 1,
+                        ")" | "]" | "}" => arm_depth = (arm_depth - 1).max(0),
+                        "," if arm_depth == 0 => break,
+                        _ => {}
+                    }
+                    arm_end += 1;
+                }
+                let scope = (
+                    tokens[code_indices[ci]].end,
+                    if arm_end < code_indices.len() {
+                        tokens[code_indices[arm_end]].start
+                    } else {
+                        tokens[code_indices[close_ci]].end
+                    },
+                );
+                bindings.extend(pattern_bindings(
+                    tokens,
+                    code_indices,
+                    arm_start,
+                    ci,
+                    scope,
+                    tokens[code_indices[arm_start.min(close_ci)]].start,
+                ));
+                arm_start = arm_end + 1;
+                ci = arm_end;
+            }
+            "," if depth == 0 => {
+                arm_start = ci + 1;
+            }
+            _ => {}
+        }
+        ci += 1;
+    }
+    bindings
+}
+
+fn parse_if_is_bindings(
+    tokens: &[Token],
+    code_indices: &[usize],
+    brace_matches: &std::collections::HashMap<usize, usize>,
+    if_ci: usize,
+) -> Vec<LocalBinding> {
+    let Some(body_ci) = find_body_brace(tokens, code_indices, if_ci + 1) else {
+        return Vec::new();
+    };
+    let mut is_ci = None;
+    let mut depth = 0i32;
+    for ci in if_ci + 1..body_ci {
+        let text = tokens[code_indices[ci]].text.as_str();
+        match text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = (depth - 1).max(0),
+            "is" if depth == 0 => is_ci = Some(ci),
+            _ => {}
+        }
+    }
+    let Some(is_ci) = is_ci else {
+        return Vec::new();
+    };
+    let mut pattern_end = body_ci;
+    for ci in is_ci + 1..body_ci {
+        if matches!(tokens[code_indices[ci]].text.as_str(), "&&" | "||") {
+            pattern_end = ci;
+            break;
+        }
+    }
+    pattern_bindings(
+        tokens,
+        code_indices,
+        is_ci + 1,
+        pattern_end,
+        brace_scope(tokens, code_indices, brace_matches, body_ci),
+        tokens[code_indices[if_ci]].start,
+    )
+}
+
 pub fn infer_literal_type(expr: &str) -> Option<String> {
     let e = expr.trim();
     if e.is_empty() {
@@ -2082,6 +2812,29 @@ fn collect_occurrences(tokens: &[Token], code_indices: &[usize]) -> Vec<IdentOcc
         let next = code_indices.get(ci + 1).map(|&n| tokens[n].text.as_str());
 
         let is_member = prev == Some(".");
+        let receiver = if is_member {
+            let mut parts = Vec::new();
+            let mut j = ci;
+            while j >= 2 && tokens[code_indices[j - 1]].text == "." {
+                let segment = &tokens[code_indices[j - 2]];
+                if !matches!(
+                    segment.kind,
+                    TokenKind::Ident | TokenKind::RawIdent | TokenKind::Keyword
+                ) {
+                    break;
+                }
+                parts.push(segment.text.clone());
+                j -= 2;
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                parts.reverse();
+                Some(parts.join("."))
+            }
+        } else {
+            None
+        };
         let is_write = matches!(
             prev,
             Some("let" | "mut" | "fn" | "struct" | "enum" | "trait" | "type" | "const")
@@ -2096,6 +2849,7 @@ fn collect_occurrences(tokens: &[Token], code_indices: &[usize]) -> Vec<IdentOcc
             end: tok.end,
             is_write,
             is_member,
+            receiver,
         });
     }
     out
@@ -2110,17 +2864,28 @@ impl ParsedDoc {
         self.line_index.span_to_range(src, start, end)
     }
 
+    pub fn ident_token_at(&self, offset: usize) -> Option<&Token> {
+        self.tokens.iter().find(|t| {
+            matches!(t.kind, TokenKind::Ident | TokenKind::RawIdent)
+                && offset >= t.start
+                && offset <= t.end
+        })
+    }
+
     /// Find the innermost local variable declaration visible at `offset`.
     pub fn find_local_at(&self, name: &str, offset: usize) -> Option<&LocalBinding> {
         self.locals
             .iter()
             .filter(|l| {
                 l.name == name
-                    && l.start <= offset
-                    && offset >= l.scope_start
-                    && offset <= l.scope_end
+                    && ((offset >= l.name_start && offset <= l.name_end)
+                        || (l.start <= offset && offset >= l.scope_start && offset <= l.scope_end))
             })
-            .max_by_key(|l| l.start)
+            .max_by(|a, b| {
+                a.start
+                    .cmp(&b.start)
+                    .then_with(|| (b.scope_end - b.scope_start).cmp(&(a.scope_end - a.scope_start)))
+            })
     }
 
     /// Find the enclosing function/method declaration containing `offset`.
@@ -2209,5 +2974,68 @@ test "shapes" {
             .locals
             .iter()
             .any(|l| l.name == "base" && l.inferred_type.as_deref() == Some("Point")));
+    }
+
+    #[test]
+    fn parses_trait_service_and_layer_methods() {
+        let src = r#"namespace demo
+
+pub trait Show {
+    fn show(self: Self) -> str
+    fn label(self: Self) -> str { self.show() }
+}
+
+pub shareable service Fs {
+    fn read_text(path: str) -> str fails { IoError }
+    fn write_text(path: str, text: str) fails { IoError }
+}
+
+pub layer MemFs: Fs {
+    fn read_text(path: str) -> str fails { IoError } {
+        let contents = ""
+        contents
+    }
+    fn write_text(path: str, text: str) fails { IoError } {}
+}
+
+pub fn std.Point.norm(p: Point) -> i64 { p.x }
+pub fn Vec<T>.push_all(mut xs: Vec<T>, move x: T) {}
+pub fn first(xs: [str]) -> view str from { xs } { xs[0] }
+
+@derive(std.Json)
+pub struct User {
+    @std.Json(omit_empty) pub nick: str = "",
+}
+"#;
+        let doc = parse_document(src);
+
+        let show = doc.decls.iter().find(|d| d.name == "show").unwrap();
+        assert_eq!(show.kind, DeclKind::Method);
+        assert_eq!(show.receiver_type.as_deref(), Some("Show"));
+
+        let reads: Vec<_> = doc.decls.iter().filter(|d| d.name == "read_text").collect();
+        assert_eq!(reads.len(), 2);
+        assert!(reads
+            .iter()
+            .all(|d| d.receiver_type.as_deref() == Some("Fs")));
+        assert!(doc.locals.iter().any(|l| l.name == "contents"));
+
+        let norm = doc.decls.iter().find(|d| d.name == "norm").unwrap();
+        assert_eq!(norm.receiver_type.as_deref(), Some("Point"));
+
+        let push_all = doc.decls.iter().find(|d| d.name == "push_all").unwrap();
+        assert_eq!(push_all.receiver_type.as_deref(), Some("Vec"));
+
+        let first = doc.decls.iter().find(|d| d.name == "first").unwrap();
+        assert_eq!(first.return_type.as_deref(), Some("view str"));
+        assert!(first.signature.contains("from { xs }"));
+
+        let user = doc.decls.iter().find(|d| d.name == "User").unwrap();
+        assert_eq!(user.fields.len(), 1);
+        assert_eq!(user.fields[0].name, "nick");
+        assert_eq!(
+            &src[user.fields[0].name_start..user.fields[0].name_end],
+            "nick"
+        );
     }
 }

@@ -396,6 +396,7 @@ pub const STD_MEMBERS: &[StdEntry] = &[
     StdEntry { path: "std.Vec", label: "Vec", detail: "Growable contiguous array `Vec<T>` (prelude)", doc: "Prelude type. Auto-borrows as `[T]`. Indexing `v[i]` traps out of bounds; `.get(i)` fails `{ NotFound }`.", kind: CompletionItemKind::STRUCT, insert_text: None },
     StdEntry { path: "std.Map", label: "Map", detail: "Hash map `Map<K, V>` (prelude)", doc: "Prelude type requiring `K: Eq + Hash`. Preserves insertion order until `.remove`.", kind: CompletionItemKind::STRUCT, insert_text: None },
     StdEntry { path: "std.Set", label: "Set", detail: "Hash set `Set<T>` (prelude)", doc: "Prelude type requiring `T: Eq + Hash`.", kind: CompletionItemKind::STRUCT, insert_text: None },
+    StdEntry { path: "std.SecureMap", label: "SecureMap", detail: "Hash-flooding-resistant map `std.SecureMap<K, V>`", doc: "Map variant for untrusted keys.", kind: CompletionItemKind::STRUCT, insert_text: None },
     StdEntry { path: "std.OrderedMap", label: "OrderedMap", detail: "Order-preserving map `std.OrderedMap<K, V>`", doc: "Not in prelude; preserves insertion order even across `.remove`.", kind: CompletionItemKind::STRUCT, insert_text: None },
     StdEntry { path: "std.Option", label: "Option", detail: "Optional value `.Some(T)` | `.None` (prelude)", doc: "Use `.Some(v)` when type is known, else `Option.Some(v)`.", kind: CompletionItemKind::ENUM, insert_text: None },
     StdEntry { path: "std.Result", label: "Result", detail: "Explicit result `.Ok(T)` | `.Err(E)` (prelude)", doc: "Returned by `try expr`. Propagate with `?`.", kind: CompletionItemKind::ENUM, insert_text: None },
@@ -410,9 +411,10 @@ pub const STD_MEMBERS: &[StdEntry] = &[
     StdEntry { path: "std.path", label: "path", detail: "module std.path", doc: "Path manipulation: `join`, `parent`, `normalize`, `relative`, `OsPath`.", kind: CompletionItemKind::MODULE, insert_text: None },
     StdEntry { path: "std.os", label: "os", detail: "module std.os", doc: "Process args, env, `Fd`, `Libc`.", kind: CompletionItemKind::MODULE, insert_text: None },
     StdEntry { path: "std.sys", label: "sys", detail: "module std.sys", doc: "Effect services: `Host`, `Fs`, `MemFs`, `Stdio`, `Env`, `IoError`, `write_text`.", kind: CompletionItemKind::MODULE, insert_text: None },
-    StdEntry { path: "std.time", label: "time", detail: "module std.time", doc: "Durations (`millis`, `secs`, ...) and clocks.", kind: CompletionItemKind::MODULE, insert_text: None },
+    StdEntry { path: "std.time", label: "time", detail: "module std.time", doc: "Durations (`millis`, `seconds`, ...) and clocks.", kind: CompletionItemKind::MODULE, insert_text: None },
     StdEntry { path: "std.tasks", label: "tasks", detail: "module std.tasks", doc: "Structured concurrency: `Tasks`, `sleep`, channels, pools.", kind: CompletionItemKind::MODULE, insert_text: None },
     StdEntry { path: "std.mem", label: "mem", detail: "module std.mem", doc: "Memory utilities: `take(mut x)`, `replace(mut x, move v)`.", kind: CompletionItemKind::MODULE, insert_text: None },
+    StdEntry { path: "std.sync", label: "sync", detail: "module std.sync", doc: "Shared ownership and synchronization: `Shared`, `Mutex`, `Atomic`, `Channel`.", kind: CompletionItemKind::MODULE, insert_text: None },
     StdEntry { path: "std.r#test", label: "r#test", detail: "module std.r#test", doc: "Test helpers such as `TempDir.with_prefix`.", kind: CompletionItemKind::MODULE, insert_text: None },
 
     // `std.sys.*`
@@ -422,6 +424,9 @@ pub const STD_MEMBERS: &[StdEntry] = &[
     StdEntry { path: "std.sys.Stdio", label: "Stdio", detail: "Service: Standard I/O", doc: "Functions: `read_in`, `write_out`, `eprintln`.", kind: CompletionItemKind::INTERFACE, insert_text: None },
     StdEntry { path: "std.sys.Env", label: "Env", detail: "Service: Environment & CLI arguments", doc: "Functions: `var(str) -> Option<str>`, `arg(u64) -> Option<str>`.", kind: CompletionItemKind::INTERFACE, insert_text: None },
     StdEntry { path: "std.sys.IoError", label: "IoError", detail: "Error: I/O failure", doc: "Error type raised by `Fs` and `Stdio` operations.", kind: CompletionItemKind::STRUCT, insert_text: None },
+    StdEntry { path: "std.sys.Process", label: "Process", detail: "Service: Child processes", doc: "Functions: `run_status`, `self_path`, `pid`, `kill`. Build commands with `std.sys.command`.", kind: CompletionItemKind::INTERFACE, insert_text: None },
+    StdEntry { path: "std.sys.Command", label: "Command", detail: "struct std.sys.Command", doc: "Child-process command builder.", kind: CompletionItemKind::STRUCT, insert_text: None },
+    StdEntry { path: "std.sys.command", label: "command", detail: "fn(program: str) -> std.sys.Command", doc: "Start building a child-process command.", kind: CompletionItemKind::FUNCTION, insert_text: Some("command(${1:program})") },
     StdEntry { path: "std.sys.write_text", label: "write_text", detail: "fn(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError }", doc: "Write UTF-8 text to a file.", kind: CompletionItemKind::FUNCTION, insert_text: Some("write_text(${1:path}, ${2:text})?") },
 
     // `std.sys.Fs.*`
@@ -432,10 +437,27 @@ pub const STD_MEMBERS: &[StdEntry] = &[
     StdEntry { path: "std.sys.Fs.exists", label: "exists", detail: "fn(path: str) -> bool fails { std.sys.IoError }", doc: "Check if a filesystem path exists.", kind: CompletionItemKind::FUNCTION, insert_text: Some("exists(${1:path})?") },
     StdEntry { path: "std.sys.Fs.make_dir_all", label: "make_dir_all", detail: "fn(path: str) fails { std.sys.IoError }", doc: "Recursively create directories.", kind: CompletionItemKind::FUNCTION, insert_text: Some("make_dir_all(${1:path})?") },
 
+    StdEntry { path: "std.sys.Fs.read_into", label: "read_into", detail: "fn(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError }", doc: "Read a file into an existing byte buffer.", kind: CompletionItemKind::FUNCTION, insert_text: Some("read_into(${1:path}, mut ${2:buf})?") },
+    StdEntry { path: "std.sys.Fs.stat", label: "stat", detail: "fn(path: str) -> std.sys.Stat fails { std.sys.IoError }", doc: "Return filesystem metadata for a path.", kind: CompletionItemKind::FUNCTION, insert_text: Some("stat(${1:path})?") },
+    StdEntry { path: "std.sys.Fs.remove", label: "remove", detail: "fn(path: str) fails { std.sys.IoError }", doc: "Remove a file.", kind: CompletionItemKind::FUNCTION, insert_text: Some("remove(${1:path})?") },
+    StdEntry { path: "std.sys.Fs.rename", label: "rename", detail: "fn(r#from: str, to: str) fails { std.sys.IoError }", doc: "Rename or move a filesystem path.", kind: CompletionItemKind::FUNCTION, insert_text: Some("rename(${1:from}, ${2:to})?") },
+    StdEntry { path: "std.sys.Fs.open", label: "open", detail: "fn(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError }", doc: "Open a file descriptor.", kind: CompletionItemKind::FUNCTION, insert_text: Some("open(${1:path}, ${2:how})?") },
+    StdEntry { path: "std.sys.Fs.close", label: "close", detail: "fn(move fd: std.os.Fd) fails { std.sys.IoError }", doc: "Close a file descriptor.", kind: CompletionItemKind::FUNCTION, insert_text: Some("close(move ${1:fd})?") },
+
     // `std.sys.Stdio.*`
     StdEntry { path: "std.sys.Stdio.write_out", label: "write_out", detail: "fn(data: [u8]) fails { std.sys.IoError }", doc: "Write text or bytes to stdout (`str` auto-borrows as `[u8]`).", kind: CompletionItemKind::FUNCTION, insert_text: Some("write_out(${1:msg})?") },
     StdEntry { path: "std.sys.Stdio.read_in", label: "read_in", detail: "fn(mut buf: std.bytes.Bytes) -> u64 fails { std.sys.IoError }", doc: "Append bytes from stdin into `buf`; returns `0` on EOF.", kind: CompletionItemKind::FUNCTION, insert_text: Some("read_in(mut ${1:buf})?") },
     StdEntry { path: "std.sys.Stdio.eprintln", label: "eprintln", detail: "fn(msg: str)", doc: "Print a line to stderr.", kind: CompletionItemKind::FUNCTION, insert_text: Some("eprintln(${1:msg})") },
+
+    StdEntry { path: "std.sys.Stdio.read_all_bytes", label: "read_all_bytes", detail: "fn(cap: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError }", doc: "Read stdin up to `cap` bytes.", kind: CompletionItemKind::FUNCTION, insert_text: Some("read_all_bytes(${1:cap})?") },
+    StdEntry { path: "std.sys.Stdio.write_err_bytes", label: "write_err_bytes", detail: "fn(bytes: [u8]) fails { std.sys.IoError }", doc: "Write bytes to stderr.", kind: CompletionItemKind::FUNCTION, insert_text: Some("write_err_bytes(${1:msg})?") },
+    StdEntry { path: "std.sys.Stdio.is_tty", label: "is_tty", detail: "fn(fd: i32) -> bool", doc: "Check whether a file descriptor is a terminal.", kind: CompletionItemKind::FUNCTION, insert_text: Some("is_tty(${1:fd})") },
+
+    // `std.sys.Process.*`
+    StdEntry { path: "std.sys.Process.run_status", label: "run_status", detail: "fn(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError }", doc: "Run a child process and capture its output.", kind: CompletionItemKind::FUNCTION, insert_text: Some("run_status(${1:cmd})?") },
+    StdEntry { path: "std.sys.Process.self_path", label: "self_path", detail: "fn() -> str fails { std.sys.IoError }", doc: "Return the current executable path.", kind: CompletionItemKind::FUNCTION, insert_text: Some("self_path()?") },
+    StdEntry { path: "std.sys.Process.pid", label: "pid", detail: "fn() -> u32", doc: "Return the current process id.", kind: CompletionItemKind::FUNCTION, insert_text: Some("pid()") },
+    StdEntry { path: "std.sys.Process.kill", label: "kill", detail: "fn(pid: u64, sig: i32) fails { std.os.Errno }", doc: "Send a signal to a process.", kind: CompletionItemKind::FUNCTION, insert_text: Some("kill(${1:pid}, ${2:sig})?") },
 
     // `std.sys.Env.*`
     StdEntry { path: "std.sys.Env.var", label: "var", detail: "fn(key: str) -> Option<str>", doc: "Read an environment variable.", kind: CompletionItemKind::FUNCTION, insert_text: Some("var(${1:key})") },
@@ -492,11 +514,20 @@ pub const STD_MEMBERS: &[StdEntry] = &[
     StdEntry { path: "std.tasks.Tasks", label: "Tasks", detail: "Service: Structured concurrency runtime", doc: "Use `std.tasks.Tasks.Deterministic` in deterministic tests.", kind: CompletionItemKind::INTERFACE, insert_text: None },
 
     // `std.time.*`
-    StdEntry { path: "std.time.millis", label: "millis", detail: "fn(ms: u64) -> std.time.Duration", doc: "Construct a `Duration` from milliseconds.", kind: CompletionItemKind::FUNCTION, insert_text: Some("millis(${1:100})") },
-    StdEntry { path: "std.time.secs", label: "secs", detail: "fn(s: u64) -> std.time.Duration", doc: "Construct a `Duration` from seconds.", kind: CompletionItemKind::FUNCTION, insert_text: Some("secs(${1:1})") },
+    StdEntry { path: "std.time.Duration", label: "Duration", detail: "struct std.time.Duration", doc: "A span of time constructed with `millis` or `seconds`.", kind: CompletionItemKind::STRUCT, insert_text: None },
+    StdEntry { path: "std.time.millis", label: "millis", detail: "fn(n: i64) -> std.time.Duration", doc: "Construct a `Duration` from milliseconds.", kind: CompletionItemKind::FUNCTION, insert_text: Some("millis(${1:100})") },
+    StdEntry { path: "std.time.seconds", label: "seconds", detail: "fn(n: i64) -> std.time.Duration", doc: "Construct a `Duration` from seconds.", kind: CompletionItemKind::FUNCTION, insert_text: Some("seconds(${1:1})") },
+
+    // `std.sync.*`
+    StdEntry { path: "std.sync.Shared", label: "Shared", detail: "linear struct std.sync.Shared<T>", doc: "Atomically reference-counted shared value; release handles explicitly.", kind: CompletionItemKind::STRUCT, insert_text: None },
+    StdEntry { path: "std.sync.Mutex", label: "Mutex", detail: "linear struct std.sync.Mutex<T>", doc: "Mutual-exclusion lock for a value.", kind: CompletionItemKind::STRUCT, insert_text: None },
+    StdEntry { path: "std.sync.Atomic", label: "Atomic", detail: "linear struct std.sync.Atomic<T>", doc: "Atomic value for concurrent access.", kind: CompletionItemKind::STRUCT, insert_text: None },
+    StdEntry { path: "std.sync.Channel", label: "Channel", detail: "linear struct std.sync.Channel<T>", doc: "Channel for sending values between tasks.", kind: CompletionItemKind::STRUCT, insert_text: None },
 
     // Prelude constructors (`Vec.*`, `Map.*`, `Set.*`, `Option.*`, `Result.*`)
     StdEntry { path: "Vec.new", label: "new", detail: "fn<T>() -> Vec<T>", doc: "Create an empty `Vec<T>`.", kind: CompletionItemKind::FUNCTION, insert_text: Some("new()") },
+    StdEntry { path: "Vec.filled", label: "filled", detail: "fn<T>(n: u64, move x: T) -> Vec<T>", doc: "Create a vector with `n` copies/moves of a value.", kind: CompletionItemKind::FUNCTION, insert_text: Some("filled(${1:n}, move ${2:value})") },
+    StdEntry { path: "std.Vec.filled", label: "filled", detail: "fn<T>(n: u64, move x: T) -> std.Vec<T>", doc: "Create a vector with `n` copies/moves of a value.", kind: CompletionItemKind::FUNCTION, insert_text: Some("filled(${1:n}, move ${2:value})") },
     StdEntry { path: "Vec.with_capacity", label: "with_capacity", detail: "fn<T>(cap: u64) -> Vec<T>", doc: "Create a `Vec<T>` with preallocated capacity.", kind: CompletionItemKind::FUNCTION, insert_text: Some("with_capacity(${1:cap})") },
     StdEntry { path: "Map.new", label: "new", detail: "fn<K: Eq + Hash, V>() -> Map<K, V>", doc: "Create an empty `Map<K, V>`.", kind: CompletionItemKind::FUNCTION, insert_text: Some("new()") },
     StdEntry { path: "Set.new", label: "new", detail: "fn<T: Eq + Hash>() -> Set<T>", doc: "Create an empty `Set<T>`.", kind: CompletionItemKind::FUNCTION, insert_text: Some("new()") },
@@ -977,4 +1008,707 @@ pub fn methods_for_type(ty: &str) -> Vec<&'static MethodDoc> {
         .iter()
         .filter(|m| m.receiver == bucket)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn std_table_matches_blood_0_0_23_everyday_api() {
+        assert!(lookup_std_entry("std.time.secs").is_none());
+        assert_eq!(
+            lookup_std_entry("std.time.seconds").unwrap().detail,
+            "fn(n: i64) -> std.time.Duration"
+        );
+        assert_eq!(
+            lookup_std_entry("std.time.millis").unwrap().detail,
+            "fn(n: i64) -> std.time.Duration"
+        );
+        for path in [
+            "std.sys.Fs.open",
+            "std.sys.Fs.close",
+            "std.sys.Stdio.read_all_bytes",
+            "std.sys.Process",
+            "std.sys.Process.run_status",
+            "std.sys.command",
+            "std.SecureMap",
+            "std.sync.Shared",
+            "std.Vec.filled",
+        ] {
+            assert!(lookup_std_entry(path).is_some(), "missing {path}");
+        }
+        let fs_children: Vec<&str> = std_children("std.sys.Fs")
+            .iter()
+            .map(|entry| entry.label)
+            .collect();
+        assert!(fs_children.contains(&"open"));
+        assert!(fs_children.contains(&"close"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generated std index
+//
+// The hand-written tables above are a fallback for standalone mode. When a
+// Blood toolchain is available, the index is generated from that toolchain's
+// own `share/skill/std.sig` — the compiler's public std surface, one
+// definition per line — so completion, hover, and signature help track the
+// installed compiler instead of the version this LSP was written against.
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+
+#[derive(Debug, Clone)]
+pub struct OwnedStdEntry {
+    pub path: String,
+    pub label: String,
+    pub detail: String,
+    pub doc: String,
+    pub kind: CompletionItemKind,
+    pub insert_text: Option<String>,
+    pub decl_kind: String,
+}
+
+#[derive(Debug, Default)]
+pub struct StdIndex {
+    entries: Vec<OwnedStdEntry>,
+    by_path: HashMap<String, usize>,
+    children: HashMap<String, Vec<usize>>,
+    pub source: Option<PathBuf>,
+}
+
+impl OwnedStdEntry {
+    /// Completion tier: the hand-curated everyday API first, ordinary
+    /// generated entries next, internal-looking names last. The generated
+    /// index covers the whole std surface, so without this the entries a
+    /// person reaches for daily drown in compiler internals that happen
+    /// to sort earlier alphabetically.
+    pub fn completion_rank(&self) -> u8 {
+        if lookup_std_entry(&self.path).is_some() {
+            return 0;
+        }
+        let internal = self.label.starts_with('_')
+            || self.label.contains("Internal")
+            || self
+                .path
+                .split('.')
+                .any(|segment| matches!(segment, "internal" | "internals" | "raw" | "private"));
+        if internal {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+impl StdIndex {
+    fn build(mut entries: Vec<OwnedStdEntry>, source: Option<PathBuf>) -> Self {
+        // Infer module entries from path prefixes (`std`, `std.sys`, ...).
+        let mut modules: Vec<String> = Vec::new();
+        for entry in &entries {
+            let mut prefix = String::new();
+            let segments: Vec<&str> = entry.path.split('.').collect();
+            for segment in &segments[..segments.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(segment);
+                if !modules.contains(&prefix) {
+                    modules.push(prefix.clone());
+                }
+            }
+        }
+        for module in modules {
+            if !entries.iter().any(|e| e.path == module) {
+                entries.push(OwnedStdEntry {
+                    label: module.rsplit('.').next().unwrap_or(&module).to_string(),
+                    detail: format!("module {module}"),
+                    doc: format!("Blood std module `{module}`."),
+                    kind: CompletionItemKind::MODULE,
+                    insert_text: None,
+                    decl_kind: "module".to_string(),
+                    path: module,
+                });
+            }
+        }
+
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        entries.dedup_by(|a, b| a.path == b.path);
+        let mut by_path = HashMap::new();
+        let mut children: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            by_path.insert(entry.path.clone(), idx);
+            if let Some((parent, _)) = entry.path.rsplit_once('.') {
+                children.entry(parent.to_string()).or_default().push(idx);
+            }
+        }
+        Self {
+            entries,
+            by_path,
+            children,
+            source,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn lookup(&self, path: &str) -> Option<&OwnedStdEntry> {
+        self.by_path.get(path).map(|&idx| &self.entries[idx])
+    }
+
+    pub fn children_of(&self, prefix: &str) -> Vec<&OwnedStdEntry> {
+        let mut out: Vec<&OwnedStdEntry> = self
+            .children
+            .get(prefix)
+            .map(|idxs| idxs.iter().map(|&idx| &self.entries[idx]).collect())
+            .unwrap_or_default();
+        // Rank first so clients that ignore `sortText` still see the
+        // everyday API above generated internals.
+        out.sort_by(|a, b| {
+            a.completion_rank()
+                .cmp(&b.completion_rank())
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        out
+    }
+
+    pub fn services(&self) -> Vec<&OwnedStdEntry> {
+        let mut out: Vec<&OwnedStdEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.decl_kind == "service")
+            .collect();
+        out.sort_by(|a, b| {
+            a.completion_rank()
+                .cmp(&b.completion_rank())
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        out
+    }
+
+    pub fn errors(&self) -> Vec<&OwnedStdEntry> {
+        let mut out: Vec<&OwnedStdEntry> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                matches!(e.decl_kind.as_str(), "struct" | "enum")
+                    && (e.label.ends_with("Error")
+                        || matches!(e.label.as_str(), "Malformed" | "Overflow" | "IoError"))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.completion_rank()
+                .cmp(&b.completion_rank())
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        out
+    }
+
+    /// Methods declared on a std type, resolved by type name. Ambiguous
+    /// basenames prefer the prelude spelling (`std.Vec`, `std.bytes.Bytes`).
+    pub fn methods_for_type(&self, ty: &str) -> Vec<&OwnedStdEntry> {
+        let base = ty
+            .trim()
+            .strip_prefix("view ")
+            .unwrap_or(ty.trim())
+            .split('<')
+            .next()
+            .unwrap_or("")
+            .rsplit('.')
+            .next()
+            .unwrap_or("");
+        let preferred = match base {
+            "Vec" => Some("std.Vec"),
+            "Map" => Some("std.Map"),
+            "Set" => Some("std.Set"),
+            "Option" => Some("std.Option"),
+            "Result" => Some("std.Result"),
+            "Bytes" => Some("std.bytes.Bytes"),
+            "str" => Some("std.str"),
+            _ => None,
+        };
+        let parent = preferred
+            .filter(|path| self.lookup(path).is_some())
+            .map(ToString::to_string)
+            .or_else(|| {
+                let mut candidates: Vec<&str> = self
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.label == base
+                            && matches!(e.decl_kind.as_str(), "struct" | "enum" | "trait")
+                    })
+                    .map(|e| e.path.as_str())
+                    .collect();
+                candidates.sort();
+                candidates.first().map(|path| path.to_string())
+            });
+        match parent {
+            Some(parent) => self
+                .children_of(&parent)
+                .into_iter()
+                .filter(|e| e.decl_kind == "fn")
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+}
+
+fn fallback_std_index() -> StdIndex {
+    let mut entries: Vec<OwnedStdEntry> = Vec::new();
+    for entry in STD_MEMBERS
+        .iter()
+        .chain(SERVICE_ENTRIES)
+        .chain(ERROR_ENTRIES)
+    {
+        if entries.iter().any(|e| e.path == entry.path) {
+            continue;
+        }
+        entries.push(OwnedStdEntry {
+            path: entry.path.to_string(),
+            label: entry.label.to_string(),
+            detail: entry.detail.to_string(),
+            doc: entry.doc.to_string(),
+            kind: entry.kind,
+            insert_text: entry.insert_text.map(ToString::to_string),
+            decl_kind: if SERVICE_ENTRIES.iter().any(|s| s.path == entry.path) {
+                "service".to_string()
+            } else if entry.detail.starts_with("fn") {
+                "fn".to_string()
+            } else {
+                "type".to_string()
+            },
+        });
+    }
+    StdIndex::build(entries, None)
+}
+
+fn std_index_slot() -> &'static RwLock<Option<Arc<StdIndex>>> {
+    static SLOT: OnceLock<RwLock<Option<Arc<StdIndex>>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+pub fn current_std_index() -> Arc<StdIndex> {
+    if let Ok(guard) = std_index_slot().read() {
+        if let Some(index) = &*guard {
+            return index.clone();
+        }
+    }
+    let index = Arc::new(fallback_std_index());
+    if let Ok(mut guard) = std_index_slot().write() {
+        if guard.is_none() {
+            *guard = Some(index.clone());
+        }
+    }
+    index
+}
+
+/// Generate the std index from the toolchain that owns `blood_bin`.
+/// Returns the number of indexed entries, or `None` when no `std.sig`
+/// could be found (the hand-written fallback stays in effect).
+pub fn load_std_index(blood_bin: &str) -> Option<usize> {
+    let sig_path = find_std_sig(blood_bin)?;
+    let text = std::fs::read_to_string(&sig_path).ok()?;
+    let index = parse_std_sig(&text, Some(sig_path));
+    if index.len() < 100 {
+        return None;
+    }
+    let count = index.len();
+    if let Ok(mut guard) = std_index_slot().write() {
+        *guard = Some(Arc::new(index));
+    }
+    Some(count)
+}
+
+fn find_std_sig(blood_bin: &str) -> Option<PathBuf> {
+    let exe = resolve_executable(blood_bin)?;
+    let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let mut dir = canonical.parent();
+    for _ in 0..5 {
+        let Some(current) = dir else { break };
+        for candidate in [
+            current.join("share/skill/std.sig"),
+            current.join("../share/skill/std.sig"),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+fn resolve_executable(bin: &str) -> Option<PathBuf> {
+    let path = Path::new(bin);
+    if path.components().count() > 1 {
+        return Some(path.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let candidate = dir.join(format!("{bin}.exe"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_std_sig(text: &str, source: Option<PathBuf>) -> StdIndex {
+    let mut entries: Vec<OwnedStdEntry> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(entry) = parse_std_sig_line(line) else {
+            continue;
+        };
+        // Struct fields and enum variants become child entries.
+        let children = parse_sig_children(&entry);
+        entries.push(entry);
+        entries.extend(children);
+    }
+    // Second pass: function snippets need to know whether the parent is a
+    // type (first parameter may be the receiver) or a module/service.
+    let parent_kinds: HashMap<String, String> = entries
+        .iter()
+        .map(|e| (e.path.clone(), e.decl_kind.clone()))
+        .collect();
+    for entry in &mut entries {
+        if entry.decl_kind == "fn" && entry.insert_text.is_none() {
+            let parent = entry.path.rsplit_once('.').map(|(p, _)| p.to_string());
+            let parent_is_type = parent
+                .as_deref()
+                .and_then(|p| parent_kinds.get(p))
+                .is_some_and(|kind| matches!(kind.as_str(), "struct" | "enum" | "trait"));
+            entry.insert_text = Some(fn_snippet(entry, parent_is_type));
+        }
+    }
+    StdIndex::build(entries, source)
+}
+
+fn parse_std_sig_line(line: &str) -> Option<OwnedStdEntry> {
+    let mut rest = line;
+    loop {
+        let mut stripped = false;
+        for modifier in ["pub ", "priv ", "shareable ", "extern ", "linear "] {
+            if let Some(next) = rest.strip_prefix(modifier) {
+                rest = next.trim_start();
+                stripped = true;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    let (kind_word, after_kind) = rest.split_once(char::is_whitespace)?;
+    let decl_kind = match kind_word {
+        "fn" | "struct" | "enum" | "trait" | "service" | "layer" | "const" | "type" | "bundle" => {
+            kind_word
+        }
+        _ => return None,
+    };
+    let after_kind = after_kind.trim_start();
+    let path_end = after_kind
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+        .unwrap_or(after_kind.len());
+    let path = &after_kind[..path_end];
+    if !path.contains('.') {
+        return None;
+    }
+    let remainder = after_kind[path_end..].trim_start();
+    let detail = if decl_kind == "fn" {
+        format!("fn{remainder}")
+    } else if remainder.is_empty() {
+        decl_kind.to_string()
+    } else {
+        format!("{decl_kind} {remainder}")
+    };
+    let label = path.rsplit('.').next().unwrap_or(path).to_string();
+    let kind = match decl_kind {
+        "fn" => CompletionItemKind::FUNCTION,
+        "struct" => CompletionItemKind::STRUCT,
+        "enum" => CompletionItemKind::ENUM,
+        "trait" | "service" | "layer" | "bundle" => CompletionItemKind::INTERFACE,
+        "const" => CompletionItemKind::CONSTANT,
+        _ => CompletionItemKind::CLASS,
+    };
+    let doc = lookup_std_entry(path)
+        .map(|entry| entry.doc.to_string())
+        .unwrap_or_else(|| format!("`{path}` — generated from the installed Blood std index."));
+    Some(OwnedStdEntry {
+        path: path.to_string(),
+        label,
+        detail,
+        doc,
+        kind,
+        insert_text: None,
+        decl_kind: decl_kind.to_string(),
+    })
+}
+
+fn parse_sig_children(entry: &OwnedStdEntry) -> Vec<OwnedStdEntry> {
+    if !matches!(entry.decl_kind.as_str(), "struct" | "enum") {
+        return Vec::new();
+    }
+    let Some(open) = entry.detail.find('{') else {
+        return Vec::new();
+    };
+    let Some(close) = entry.detail.rfind('}') else {
+        return Vec::new();
+    };
+    if close <= open {
+        return Vec::new();
+    }
+    let body = &entry.detail[open + 1..close];
+    let mut out = Vec::new();
+    for part in split_top_level(body) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if entry.decl_kind == "struct" {
+            let Some((name, ty)) = part.split_once(':') else {
+                continue;
+            };
+            let name = name
+                .trim()
+                .strip_prefix("pub ")
+                .unwrap_or(name.trim())
+                .strip_prefix("priv ")
+                .unwrap_or(name.trim().strip_prefix("pub ").unwrap_or(name.trim()))
+                .trim();
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            out.push(OwnedStdEntry {
+                path: format!("{}.{}", entry.path, name),
+                label: name.to_string(),
+                detail: format!("{name}: {}", ty.trim()),
+                doc: format!("Field of `{}`.", entry.path),
+                kind: CompletionItemKind::FIELD,
+                insert_text: None,
+                decl_kind: "field".to_string(),
+            });
+        } else {
+            let name_end = part
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(part.len());
+            let name = &part[..name_end];
+            if name.is_empty() {
+                continue;
+            }
+            out.push(OwnedStdEntry {
+                path: format!("{}.{}", entry.path, name),
+                label: name.to_string(),
+                detail: format!("{}.{}", entry.path, part),
+                doc: format!("Variant of `{}`.", entry.path),
+                kind: CompletionItemKind::ENUM_MEMBER,
+                insert_text: None,
+                decl_kind: "variant".to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn split_top_level(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, ch) in text.char_indices() {
+        match ch {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(text[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = text[start..].trim();
+    if !last.is_empty() {
+        out.push(last.to_string());
+    }
+    out
+}
+
+fn fn_snippet(entry: &OwnedStdEntry, parent_is_type: bool) -> String {
+    let detail = &entry.detail;
+    let Some(open) = detail.find('(') else {
+        return format!("{}()", entry.label);
+    };
+    let Some(close) = matching_paren(detail, open) else {
+        return format!("{}()", entry.label);
+    };
+    let params = split_top_level(&detail[open + 1..close]);
+    let parent_label = entry
+        .path
+        .rsplit_once('.')
+        .and_then(|(parent, _)| parent.rsplit('.').next())
+        .unwrap_or("");
+    let mut names: Vec<String> = Vec::new();
+    for (idx, param) in params.iter().enumerate() {
+        let Some((name, ty)) = param.split_once(':') else {
+            continue;
+        };
+        let name = name
+            .trim()
+            .strip_prefix("mut ")
+            .unwrap_or(name.trim())
+            .strip_prefix("move ")
+            .unwrap_or(name.trim().strip_prefix("mut ").unwrap_or(name.trim()))
+            .trim()
+            .trim_start_matches("r#")
+            .trim_start_matches('_')
+            .to_string();
+        let ty_base = ty
+            .trim()
+            .strip_prefix("view ")
+            .unwrap_or(ty.trim())
+            .split('<')
+            .next()
+            .unwrap_or("")
+            .rsplit('.')
+            .next()
+            .unwrap_or("");
+        if idx == 0 && parent_is_type && (ty_base == parent_label || ty_base == "Self") {
+            continue;
+        }
+        if !name.is_empty() {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return format!("{}()", entry.label);
+    }
+    let placeholders: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("${{{}:{}}}", i + 1, name))
+        .collect();
+    format!("{}({})", entry.label, placeholders.join(", "))
+}
+
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, ch) in text.char_indices().skip(open) {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod generated_index_tests {
+    use super::*;
+
+    #[test]
+    fn parses_std_sig_into_children_services_and_snippets() {
+        let sig = "\
+# comment
+shareable service std.sys.Fs default std.sys.SystemFs
+fn std.sys.Fs.read_text(path: str) -> str fails { std.sys.IoError }
+fn std.sys.Fs.open(path: str, how: std.sys.OpenHow) -> std.os.Fd
+struct std.time.Duration { ns: i64 }
+fn std.time.seconds(n: i64) -> std.time.Duration
+struct std.Vec<T> { items: buf<T> }
+fn std.Vec.push<T>(mut v: Vec<T>, move x: T)
+fn std.Vec.filled<T>(n: u64, move x: T) -> std.Vec<T>
+enum std.Option<T> { None, Some { value: T } }
+impl<T> std.Eq for Vec<T>
+";
+        let index = parse_std_sig(sig, None);
+        assert_eq!(index.lookup("std.sys.Fs").unwrap().decl_kind, "service");
+        assert_eq!(index.services().len(), 1);
+        let fs_children: Vec<&str> = index
+            .children_of("std.sys.Fs")
+            .iter()
+            .map(|e| e.label.as_str())
+            .collect();
+        assert_eq!(fs_children, vec!["open", "read_text"]);
+        assert_eq!(
+            index
+                .lookup("std.sys.Fs.read_text")
+                .unwrap()
+                .insert_text
+                .as_deref(),
+            Some("read_text(${1:path})")
+        );
+        assert!(index.lookup("std.time.Duration.ns").is_some());
+        assert!(index.lookup("std.Option.Some").is_some());
+        assert!(index.lookup("std.sys").is_some(), "module inferred");
+        let vec_methods: Vec<&str> = index
+            .methods_for_type("Vec<i64>")
+            .iter()
+            .map(|e| e.label.as_str())
+            .collect();
+        assert_eq!(vec_methods, vec!["filled", "push"]);
+        assert_eq!(
+            index.lookup("std.Vec.push").unwrap().insert_text.as_deref(),
+            Some("push(${1:x})"),
+            "receiver parameter is not a snippet placeholder"
+        );
+    }
+
+    #[test]
+    fn everyday_api_ranks_above_generated_and_internal_entries() {
+        // `std.time.seconds` is in the hand-curated table; the other two
+        // only exist in the generated index, and `_hidden` looks internal.
+        let sig = "\
+fn std.time._hidden(n: i64) -> std.time.Duration
+fn std.time.aaa_unknown(n: i64) -> std.time.Duration
+fn std.time.seconds(n: i64) -> std.time.Duration
+";
+        let index = parse_std_sig(sig, None);
+        let children: Vec<(&str, u8)> = index
+            .children_of("std.time")
+            .iter()
+            .map(|e| (e.label.as_str(), e.completion_rank()))
+            .collect();
+        assert_eq!(
+            children,
+            vec![("seconds", 0), ("aaa_unknown", 1), ("_hidden", 2)]
+        );
+    }
+
+    #[test]
+    fn finds_std_sig_next_to_toolchain_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("blood");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        let sig_dir = dir.path().join("share/skill");
+        std::fs::create_dir_all(&sig_dir).unwrap();
+        std::fs::write(sig_dir.join("std.sig"), "fn std.time.seconds(n: i64)\n").unwrap();
+        assert_eq!(
+            find_std_sig(bin.to_str().unwrap()),
+            Some(sig_dir.join("std.sig"))
+        );
+    }
 }

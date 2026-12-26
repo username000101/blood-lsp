@@ -66,7 +66,7 @@ Both editor extensions also support switching directly to native `blood lsp` mod
 | --- | --- |
 | [`server/`](server/) | `blood-lsp` Rust LSP 3.17 server (`tower-lsp`, `tokio`, `dashmap`) with unit and end-to-end integration tests |
 | [`editors/vscode/`](editors/vscode/) | Full VS Code extension (works in VS Code, Cursor, Windsurf, VSCodium) with LSP client, TextMate grammar, snippets, commands, tasks, and status bar switcher |
-| [`editors/zed/`](editors/zed/) | Full Zed extension (`extension.toml`, `wasm32-wasip1` Rust `zed_extension_api` bridge, tree-sitter grammar wiring & queries) |
+| [`editors/zed/`](editors/zed/) | Full Zed extension (`extension.toml`, `wasm32-wasip2` Rust `zed_extension_api` bridge, tree-sitter grammar wiring & queries) |
 
 ## Quick Start
 
@@ -119,7 +119,7 @@ See [`editors/vscode/README.md`](editors/vscode/README.md) for all commands, tas
 1. Open Zed and invoke **zed: install dev extension** from the Command Palette.
 2. Select `editors/zed/` from your local clone of this repository.
 
-Zed compiles `editors/zed` to `wasm32-wasip1`, registers `tree-sitter-blood` syntax highlighting, and launches `blood-lsp` (or falls back to `blood lsp`).
+Zed compiles `editors/zed` to `wasm32-wasip2`, registers `tree-sitter-blood` syntax highlighting, and launches `blood-lsp` (or falls back to `blood lsp`).
 
 See [`editors/zed/README.md`](editors/zed/README.md) for `settings.json` overrides and manual WASM builds.
 
@@ -159,9 +159,9 @@ npm run package
 
 # 3. Zed WASM extension build & clippy
 cd ../editors/zed
-rustup target add wasm32-wasip1
-cargo build --target wasm32-wasip1 --release
-cargo clippy --target wasm32-wasip1 -- -D warnings
+rustup target add wasm32-wasip2
+cargo build --target wasm32-wasip2 --release
+cargo clippy --target wasm32-wasip2 -- -D warnings
 ```
 
 ## Ecosystem & Donation

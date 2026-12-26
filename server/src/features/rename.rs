@@ -2,18 +2,26 @@ use std::collections::HashMap;
 
 use tower_lsp::lsp_types::{Position, PrepareRenameResponse, TextEdit, Url, WorkspaceEdit};
 
-use crate::features::navigation::provide_references;
+use crate::features::navigation::{provide_references, resolve_symbol};
 use crate::parser::{is_keyword, is_scalar_type};
 use crate::text::word_at_offset;
 use crate::workspace::{DocumentState, Workspace};
 
-pub fn prepare_rename(doc: &DocumentState, pos: Position) -> Option<PrepareRenameResponse> {
+pub fn prepare_rename(
+    workspace: &Workspace,
+    doc: &DocumentState,
+    pos: Position,
+) -> Option<PrepareRenameResponse> {
     let offset = doc.parsed.line_index.position_to_offset(&doc.text, pos);
+    // Reject words inside strings and comments, and names we cannot resolve
+    // to one symbol. Renaming an ambiguous name would corrupt other symbols.
+    doc.parsed.ident_token_at(offset)?;
     let (word, start, end) = word_at_offset(&doc.text, offset)?;
 
     if is_keyword(&word)
         || is_scalar_type(&word)
         || matches!(word.as_str(), "std" | "true" | "false" | "self")
+        || resolve_symbol(workspace, doc, pos).is_none()
     {
         return None;
     }
@@ -34,14 +42,15 @@ pub fn provide_rename(
     if new_name.is_empty() || is_keyword(new_name) {
         return None;
     }
-    let valid_ident = new_name.starts_with("r#")
-        || (new_name
+    let bare_name = new_name.strip_prefix("r#").unwrap_or(new_name);
+    let valid_ident = !bare_name.is_empty()
+        && bare_name
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && new_name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        && bare_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
     if !valid_ident {
         return None;
     }

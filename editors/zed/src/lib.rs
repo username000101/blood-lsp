@@ -184,7 +184,15 @@ impl BloodExtension {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
                     let name_str = name.to_string_lossy();
-                    if name_str.starts_with("blood-lsp-") && name_str != version_dir {
+                    let is_cached_version =
+                        name_str.strip_prefix("blood-lsp-").is_some_and(|version| {
+                            version
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_digit() || c == 'v')
+                                && entry.path().join(bin_name).is_file()
+                        });
+                    if is_cached_version && name_str != version_dir {
                         let _ = fs::remove_dir_all(entry.path());
                     }
                 }
@@ -250,16 +258,10 @@ impl zed::Extension for BloodExtension {
         let detail = completion.detail.as_deref();
         match completion.kind? {
             CompletionKind::Function | CompletionKind::Method => {
-                let code = match detail {
-                    Some(sig) if sig.contains("fn") => sig.to_string(),
-                    Some(sig) => format!("fn {} {sig}", completion.label),
-                    None => format!("fn {}()", completion.label),
-                };
-                let filter_start = code.find(&completion.label).unwrap_or(0);
-                let filter_end = filter_start + completion.label.len();
+                let (code, filter_range) = function_completion_code(&completion.label, detail);
                 Some(CodeLabel {
                     spans: vec![CodeLabelSpan::code_range(0..code.len())],
-                    filter_range: (filter_start..filter_end).into(),
+                    filter_range: filter_range.into(),
                     code,
                 })
             }
@@ -278,13 +280,10 @@ impl zed::Extension for BloodExtension {
                 })
             }
             CompletionKind::Field => {
-                let code = detail
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| completion.label.clone());
-                let len = completion.label.len().min(code.len());
+                let (code, filter_range) = field_completion_code(&completion.label, detail);
                 Some(CodeLabel {
                     spans: vec![CodeLabelSpan::code_range(0..code.len())],
-                    filter_range: (0..len).into(),
+                    filter_range: filter_range.into(),
                     code,
                 })
             }
@@ -315,4 +314,143 @@ impl zed::Extension for BloodExtension {
     }
 }
 
+fn function_completion_code(label: &str, detail: Option<&str>) -> (String, std::ops::Range<usize>) {
+    let Some(detail) = detail.map(str::trim).filter(|d| !d.is_empty()) else {
+        let code = format!("fn {label}()");
+        return (code, 3..3 + label.len());
+    };
+
+    if let Some(start) = declaration_label_start(detail, label) {
+        return (detail.to_string(), start..start + label.len());
+    }
+
+    // The hybrid server describes stdlib and builtin methods with an anonymous
+    // signature such as `fn(path: str) -> str`. Insert the completion label;
+    // using the detail verbatim makes the function name disappear in Zed.
+    if let Some(rest) = detail.strip_prefix("fn") {
+        if rest.starts_with('(') || rest.starts_with('<') {
+            let code = format!("fn {label}{rest}");
+            return (code, 3..3 + label.len());
+        }
+        if let Some(rest) = rest.strip_prefix(' ') {
+            // Workspace declarations already contain the name, possibly as
+            // `Type.method`. Keep those, but locate the exact final segment
+            // rather than an earlier substring (for example `x` in `Box.x`).
+            if let Some(start) = declaration_label_start(detail, label) {
+                return (detail.to_string(), start..start + label.len());
+            }
+            if rest.starts_with('(') || rest.starts_with('<') {
+                let code = format!("fn {label}{rest}");
+                return (code, 3..3 + label.len());
+            }
+        }
+    }
+
+    if detail.starts_with('(') || detail.starts_with('<') {
+        let code = format!("fn {label}{detail}");
+        return (code, 3..3 + label.len());
+    }
+
+    // A prose detail is documentation, not a signature. Do not splice it into
+    // the code label where Zed will try to highlight it as Blood.
+    let code = format!("fn {label}()");
+    (code, 3..3 + label.len())
+}
+
+fn declaration_label_start(detail: &str, label: &str) -> Option<usize> {
+    let declaration = detail
+        .strip_prefix("pub ")
+        .or_else(|| detail.strip_prefix("priv "))
+        .unwrap_or(detail);
+    let declaration_offset = detail.len() - declaration.len();
+    let after_fn = declaration.strip_prefix("fn ")?;
+    let name_end = after_fn
+        .find(|c: char| c == '(' || c == '<' || c.is_whitespace())
+        .unwrap_or(after_fn.len());
+    let qualified_name = &after_fn[..name_end];
+    let label_start = qualified_name.rfind(label)?;
+    if label_start + label.len() != qualified_name.len() {
+        return None;
+    }
+    if label_start > 0 && !qualified_name[..label_start].ends_with('.') {
+        return None;
+    }
+    Some(declaration_offset + 3 + label_start)
+}
+
+fn field_completion_code(label: &str, detail: Option<&str>) -> (String, std::ops::Range<usize>) {
+    let Some(detail) = detail.map(str::trim).filter(|d| !d.is_empty()) else {
+        return (label.to_string(), 0..label.len());
+    };
+
+    if let Some(rest) = detail.strip_prefix(label) {
+        if rest.trim_start().starts_with(':') {
+            return (detail.to_string(), 0..label.len());
+        }
+    }
+
+    // Some servers send only the field type as `detail`.
+    let code = format!("{label}: {detail}");
+    (code, 0..label.len())
+}
+
 zed::register_extension!(BloodExtension);
+
+#[cfg(test)]
+mod tests {
+    use super::{field_completion_code, function_completion_code};
+
+    #[test]
+    fn anonymous_stdlib_signature_gets_function_name() {
+        let (code, range) = function_completion_code(
+            "read_text",
+            Some("fn(path: str) -> str fails { std.sys.IoError, Malformed }"),
+        );
+        assert_eq!(
+            code,
+            "fn read_text(path: str) -> str fails { std.sys.IoError, Malformed }"
+        );
+        assert_eq!(&code[range], "read_text");
+    }
+
+    #[test]
+    fn generic_anonymous_signature_gets_name_before_type_params() {
+        let (code, range) = function_completion_code("show", Some("fn<T: Show>(v: T) -> str"));
+        assert_eq!(code, "fn show<T: Show>(v: T) -> str");
+        assert_eq!(&code[range], "show");
+    }
+
+    #[test]
+    fn workspace_declaration_is_not_duplicated() {
+        let detail = "pub fn Point.len_sq(p: Point) -> i64";
+        let (code, range) = function_completion_code("len_sq", Some(detail));
+        assert_eq!(code, detail);
+        assert_eq!(&code[range], "len_sq");
+    }
+
+    #[test]
+    fn filter_range_uses_final_name_segment() {
+        let detail = "pub fn Box.x(b: Box) -> i64";
+        let (code, range) = function_completion_code("x", Some(detail));
+        assert_eq!(code, detail);
+        assert_eq!(range, 11..12);
+    }
+
+    #[test]
+    fn prose_detail_does_not_replace_name() {
+        let (code, range) = function_completion_code("dbg", Some("Debug-print value in tests"));
+        assert_eq!(code, "fn dbg()");
+        assert_eq!(&code[range], "dbg");
+    }
+
+    #[test]
+    fn field_type_detail_gets_field_name() {
+        let (code, range) = field_completion_code("x", Some("i64"));
+        assert_eq!(code, "x: i64");
+        assert_eq!(&code[range], "x");
+
+        let (code, range) = field_completion_code("x", Some("x: i64"));
+        assert_eq!(code, "x: i64");
+        assert_eq!(&code[range], "x");
+    }
+}

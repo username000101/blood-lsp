@@ -1,6 +1,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -8,25 +10,68 @@ use url::Url;
 
 struct LspHarness {
     child: Child,
-    reader: BufReader<std::process::ChildStdout>,
+    messages: mpsc::Receiver<Value>,
+    notifications: Vec<Value>,
     next_id: i64,
 }
 
 impl LspHarness {
     fn spawn(args: &[&str], cwd: &Path) -> Self {
+        Self::spawn_env(args, cwd, &[])
+    }
+
+    fn spawn_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Self {
         let bin = env!("CARGO_BIN_EXE_blood-lsp");
-        let mut child = Command::new(bin)
+        let mut command = Command::new(bin);
+        command
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn blood-lsp");
+            .stderr(Stdio::piped());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().expect("spawn blood-lsp");
         let stdout = child.stdout.take().expect("stdout");
+        let (tx, messages) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut content_len = 0usize;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("Content-Length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut buf = vec![0u8; content_len];
+                if reader.read_exact(&mut buf).is_err() {
+                    return;
+                }
+                let Ok(msg) = serde_json::from_slice::<Value>(&buf) else {
+                    return;
+                };
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
         Self {
             child,
-            reader: BufReader::new(stdout),
+            messages,
+            notifications: Vec::new(),
             next_id: 1,
         }
     }
@@ -40,19 +85,49 @@ impl LspHarness {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
+        self.request_inner(method, Some(params))
+    }
+
+    fn request_no_params(&mut self, method: &str) -> Value {
+        self.request_inner(method, None)
+    }
+
+    fn request_inner(&mut self, method: &str, params: Option<Value>) -> Value {
         let id = self.next_id;
         self.next_id += 1;
-        self.send(&json!({
+        let mut msg = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
-            "params": params,
-        }));
+        });
+        if let Some(params) = params {
+            msg["params"] = params;
+        }
+        self.send(&msg);
         loop {
             let msg = self.recv();
+            if msg.get("method").is_some() && msg.get("id").is_some() {
+                // Server-to-client request: answer like a minimal editor.
+                let result = if msg["method"] == "workspace/configuration" {
+                    let count = msg
+                        .pointer("/params/items")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    Value::Array(vec![Value::Null; count])
+                } else {
+                    Value::Null
+                };
+                self.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"].clone(),
+                    "result": result,
+                }));
+                continue;
+            }
             if msg.get("id").and_then(Value::as_i64) == Some(id) {
                 return msg;
             }
+            self.notifications.push(msg);
         }
     }
 
@@ -64,32 +139,33 @@ impl LspHarness {
         }));
     }
 
+    fn notify_no_params(&mut self, method: &str) {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+        }));
+    }
+
     fn recv(&mut self) -> Value {
-        let mut content_len = 0usize;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = self.reader.read_line(&mut line).expect("read header");
-            assert!(n > 0, "unexpected EOF from blood-lsp");
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = trimmed.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("Content-Length") {
-                    content_len = v.trim().parse().unwrap();
-                }
-            }
-        }
-        let mut buf = vec![0u8; content_len];
-        self.reader.read_exact(&mut buf).expect("read body");
-        serde_json::from_slice(&buf).expect("parse json")
+        self.messages
+            .recv_timeout(Duration::from_secs(10))
+            .expect("timed out waiting for blood-lsp message")
     }
 
     fn shutdown(mut self) {
-        let _ = self.request("shutdown", Value::Null);
-        self.notify("exit", Value::Null);
+        let _ = self.request_no_params("shutdown");
+        self.notify_no_params("exit");
+        drop(self.child.stdin.take());
+        for _ in 0..50 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => return,
+            }
+        }
+        let _ = self.child.kill();
         let _ = self.child.wait();
+        panic!("blood-lsp did not exit after shutdown/exit");
     }
 }
 
@@ -334,18 +410,15 @@ fn hybrid_mode_with_real_blood_compiler_when_available() {
         return;
     }
 
-    let hello_dir = Path::new("/Users/chetanconikee/hello");
-    if !hello_dir.join("main.blood").exists() {
-        return;
-    }
-
-    let src = std::fs::read_to_string(hello_dir.join("main.blood")).unwrap();
-    let root_uri = Url::from_file_path(hello_dir).unwrap().to_string();
-    let file_uri = Url::from_file_path(hello_dir.join("main.blood"))
+    let dir = tempdir().unwrap();
+    let src = "namespace demo\n\npub fn greet() -> str { \"hi\" }\n\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    std.sys.Stdio.write_out(greet())?\n}\n";
+    std::fs::write(dir.path().join("main.blood"), src).unwrap();
+    let root_uri = Url::from_file_path(dir.path()).unwrap().to_string();
+    let file_uri = Url::from_file_path(dir.path().join("main.blood"))
         .unwrap()
         .to_string();
 
-    let mut lsp = LspHarness::spawn(&[], hello_dir);
+    let mut lsp = LspHarness::spawn(&[], dir.path());
     let init = lsp.request(
         "initialize",
         json!({
@@ -391,7 +464,7 @@ fn hybrid_mode_with_real_blood_compiler_when_available() {
         "textDocument/hover",
         json!({
             "textDocument": { "uri": file_uri },
-            "position": { "line": 6, "character": 15 }
+            "position": { "line": 4, "character": 15 }
         }),
     );
     assert!(kw_hover["result"]["contents"]["value"]
@@ -399,5 +472,253 @@ fn hybrid_mode_with_real_blood_compiler_when_available() {
         .unwrap()
         .contains("effect services"));
 
+    lsp.shutdown();
+}
+
+impl Drop for LspHarness {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn write_fake_blood(dir: &Path) -> String {
+    let path = dir.join("fake-blood");
+    std::fs::write(
+        &path,
+        r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+mode = os.environ.get("FAKE_BLOOD_MODE", "config")
+
+if "check" in sys.argv:
+    print(json.dumps({
+        "ok": False,
+        "diagnostics": [
+            "[check] rejected type_mismatch: expected `bool`, found `u64` (demo.other) at other.blood:3:32 (expr 0)"
+        ],
+    }))
+    sys.exit(1)
+
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+
+def recv():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1])
+    return json.loads(sys.stdin.buffer.read(length))
+
+while True:
+    msg = recv()
+    if msg is None:
+        break
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        if mode == "error":
+            send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32603, "message": "nope"}})
+        elif mode == "huge":
+            sys.stdout.buffer.write(b"Content-Length: 999999999999\r\n\r\n")
+            sys.stdout.buffer.flush()
+            break
+        else:
+            if mode == "config":
+                send({
+                    "jsonrpc": "2.0",
+                    "id": "cfg-1",
+                    "method": "workspace/configuration",
+                    "params": {"items": [{"section": "blood"}]},
+                })
+                answer = recv()
+                assert answer.get("id") == "cfg-1", answer
+                assert answer.get("result") == [None], answer
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "capabilities": {},
+                    "serverInfo": {"name": "fake-blood", "version": "9.9.9"},
+                },
+            })
+    elif method == "textDocument/didOpen" and mode == "crash":
+        uri = msg["params"]["textDocument"]["uri"]
+        send({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "diagnostics": []},
+        })
+        sys.exit(3)
+    elif method == "shutdown":
+        assert "params" not in msg, msg
+        send({"jsonrpc": "2.0", "id": msg_id, "result": None})
+    elif method == "exit":
+        assert "params" not in msg, msg
+        break
+    elif msg_id is not None:
+        send({"jsonrpc": "2.0", "id": msg_id, "result": None})
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path.to_string_lossy().into_owned()
+}
+
+fn fake_upstream_initialize(mode: &str) -> (tempfile::TempDir, LspHarness, Value, String) {
+    let dir = tempdir().unwrap();
+    let fake = write_fake_blood(dir.path());
+    let file_path = dir.path().join("main.blood");
+    let src = "namespace demo\n\npub fn greet() -> str { \"hi\" }\n";
+    std::fs::write(&file_path, src).unwrap();
+    let root_uri = Url::from_file_path(dir.path()).unwrap().to_string();
+    let file_uri = Url::from_file_path(&file_path).unwrap().to_string();
+    let mut lsp = LspHarness::spawn_env(
+        &["--blood-bin", &fake],
+        dir.path(),
+        &[("FAKE_BLOOD_MODE", mode)],
+    );
+    let init = lsp.request(
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": root_uri,
+            "capabilities": {}
+        }),
+    );
+    lsp.notify("initialized", json!({}));
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": file_uri,
+                "languageId": "blood",
+                "version": 1,
+                "text": src
+            }
+        }),
+    );
+    (dir, lsp, init, file_uri)
+}
+
+#[test]
+fn fake_upstream_server_requests_and_initialize_errors() {
+    let (_dir, lsp, init, _file_uri) = fake_upstream_initialize("config");
+    assert!(
+        init["result"]["serverInfo"]["version"]
+            .as_str()
+            .unwrap()
+            .contains("blood 9.9.9"),
+        "configuration request from upstream must be answered: {init}"
+    );
+    lsp.shutdown();
+
+    for mode in ["error", "huge"] {
+        let (_dir, lsp, init, _file_uri) = fake_upstream_initialize(mode);
+        assert!(
+            init["result"]["serverInfo"]["version"]
+                .as_str()
+                .unwrap()
+                .contains("standalone"),
+            "{mode} upstream must degrade to standalone: {init}"
+        );
+        lsp.shutdown();
+    }
+}
+
+#[test]
+fn fake_upstream_crash_falls_back_without_hanging() {
+    let (_dir, mut lsp, init, file_uri) = fake_upstream_initialize("crash");
+    assert!(init["result"]["serverInfo"]["version"]
+        .as_str()
+        .unwrap()
+        .contains("blood 9.9.9"));
+    // Give the reader a moment to observe EOF, then hover must use the local
+    // fallback instead of waiting for a dead upstream timeout.
+    std::thread::sleep(Duration::from_millis(200));
+    let hover = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": file_uri },
+            "position": { "line": 2, "character": 8 }
+        }),
+    );
+    assert!(
+        hover["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("pub fn greet() -> str"),
+        "local hover fallback after upstream crash: {hover}"
+    );
+    lsp.shutdown();
+}
+
+#[test]
+fn repo_diagnostics_publish_for_closed_files() {
+    let dir = tempdir().unwrap();
+    let fake = write_fake_blood(dir.path());
+    std::fs::write(
+        dir.path().join("package.blood"),
+        "Package { name: \"demo\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.blood"),
+        "namespace demo\n\npub fn main() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("other.blood"),
+        "namespace demo.other\n\npub fn broken() -> bool { 42 }\n",
+    )
+    .unwrap();
+    let root_uri = Url::from_file_path(dir.path()).unwrap().to_string();
+    let other_uri = Url::from_file_path(dir.path().join("other.blood"))
+        .unwrap()
+        .to_string();
+    let mut lsp = LspHarness::spawn_env(
+        &["--blood-bin", &fake],
+        dir.path(),
+        &[("FAKE_BLOOD_MODE", "config")],
+    );
+    let _init = lsp.request(
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": root_uri,
+            "capabilities": {}
+        }),
+    );
+    lsp.notify("initialized", json!({}));
+    // The debounced repo check publishes diagnostics for the closed file.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "repo diagnostics timed out"
+        );
+        let msg = lsp.recv();
+        if msg["method"] == "textDocument/publishDiagnostics" && msg["params"]["uri"] == other_uri {
+            let diagnostics = msg["params"]["diagnostics"].as_array().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0]["code"], json!("type_mismatch"));
+            assert_eq!(diagnostics[0]["range"]["start"]["line"], json!(2));
+            break;
+        }
+    }
     lsp.shutdown();
 }

@@ -202,6 +202,11 @@
           "default": [],
           "description": "Additional command-line arguments passed to the language server."
         },
+        "blood.diagnostics.repo": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run `blood check` for the whole repository and publish diagnostics for closed files."
+        },
         "blood.inlayHints.typeHints": {
           "type": "boolean",
           "default": true,

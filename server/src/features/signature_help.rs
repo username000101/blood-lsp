@@ -4,7 +4,7 @@ use tower_lsp::lsp_types::{
 };
 
 use crate::parser::DeclKind;
-use crate::stdlib::lookup_std_entry;
+use crate::stdlib::current_std_index;
 use crate::text::clamp_char_boundary;
 use crate::workspace::{DocumentState, Workspace};
 
@@ -19,8 +19,9 @@ pub fn provide_signature_help(
     let (callee_expr, active_param) = find_active_call(prefix)?;
 
     // 1. Check qualified stdlib signature (`std.sys.Fs.read_text`, `std.text.join`, ...)
-    if let Some(entry) = lookup_std_entry(&callee_expr) {
-        let params = extract_sig_params(entry.detail);
+    let index = current_std_index();
+    if let Some(entry) = index.lookup(&callee_expr) {
+        let params = extract_sig_params(&entry.detail);
         let sig = SignatureInformation {
             label: format!("{} : {}", entry.path, entry.detail),
             documentation: Some(Documentation::MarkupContent(MarkupContent {
@@ -47,8 +48,11 @@ pub fn provide_signature_help(
         if !matches!(d.kind, DeclKind::Function | DeclKind::Method) {
             continue;
         }
-        let skip =
-            usize::from(is_method_call && d.kind == DeclKind::Method && !d.params.is_empty());
+        let skip = if is_method_call {
+            d.implicit_receiver_params()
+        } else {
+            0
+        };
         let params: Vec<ParameterInformation> = d
             .params
             .iter()
@@ -171,20 +175,58 @@ fn extract_sig_params(sig: &str) -> Vec<ParameterInformation> {
     let Some(open) = sig.find('(') else {
         return Vec::new();
     };
-    let Some(close) = sig[open..].find(')').map(|o| open + o) else {
-        return Vec::new();
-    };
-    let inner = sig[open + 1..close].trim();
-    if inner.is_empty() {
-        return Vec::new();
+
+    // Find the matching close paren and split only on top-level commas, so
+    // generic, tuple, slice, and closure parameter types stay intact.
+    let mut params = Vec::new();
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut brace_depth = 0i32;
+    let mut angle_depth = 0i32;
+    let mut start = open + 1;
+
+    for (offset, ch) in sig[open..].char_indices() {
+        let idx = open + offset;
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    let param = sig[start..idx].trim();
+                    if !param.is_empty() {
+                        params.push(ParameterInformation {
+                            label: ParameterLabel::Simple(param.to_string()),
+                            documentation: None,
+                        });
+                    }
+                    return params;
+                }
+            }
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = (bracket_depth - 1).max(0),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = (brace_depth - 1).max(0),
+            '<' => angle_depth += 1,
+            '>' => angle_depth = (angle_depth - 1).max(0),
+            ',' if paren_depth == 1
+                && bracket_depth == 0
+                && brace_depth == 0
+                && angle_depth == 0 =>
+            {
+                let param = sig[start..idx].trim();
+                if !param.is_empty() {
+                    params.push(ParameterInformation {
+                        label: ParameterLabel::Simple(param.to_string()),
+                        documentation: None,
+                    });
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
     }
-    inner
-        .split(',')
-        .map(|p| ParameterInformation {
-            label: ParameterLabel::Simple(p.trim().to_string()),
-            documentation: None,
-        })
-        .collect()
+
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -198,5 +240,28 @@ mod tests {
 
         let s2 = "area(foo(1, 2), ";
         assert_eq!(find_active_call(s2), Some(("area".to_string(), 1)));
+    }
+
+    #[test]
+    fn extracts_parameters_with_nested_types() {
+        let params = extract_sig_params(
+            "fn(m: Map<str, Vec<i64>>, f: (i64, i64) -> i64, xs: [u8], n: u64) -> bool",
+        );
+        let labels: Vec<String> = params
+            .into_iter()
+            .map(|p| match p.label {
+                ParameterLabel::Simple(label) => label,
+                ParameterLabel::LabelOffsets(_) => panic!("unexpected label offsets"),
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "m: Map<str, Vec<i64>>",
+                "f: (i64, i64) -> i64",
+                "xs: [u8]",
+                "n: u64",
+            ]
+        );
     }
 }

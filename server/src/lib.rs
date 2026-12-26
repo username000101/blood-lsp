@@ -1,3 +1,4 @@
+pub mod diagnostics;
 pub mod features;
 pub mod parser;
 pub mod server;

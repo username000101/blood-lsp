@@ -151,15 +151,17 @@ pub fn qualified_path_at_offset(text: &str, offset: usize) -> Option<(String, us
     Some((text[start..w_end].to_string(), start, w_end))
 }
 
-/// Extract the dot-chain immediately before the `.` at or preceding `offset`,
-/// e.g. for `std.sys.F|` returns `Some(("std.sys", "F"))`.
+/// Extract the receiver immediately before the `.` at or preceding `offset`,
+/// e.g. for `std.sys.F|` returns `Some(("std.sys", "F"))`. Receivers may be
+/// indexed or parenthesised (`pts[0].`, `(a + b).`) and whitespace around the
+/// dot is tolerated.
 pub fn dot_prefix_before_offset(text: &str, offset: usize) -> Option<(String, String)> {
     let clamped = clamp_char_boundary(text, offset);
     let prefix = &text[..clamped];
     let bytes = prefix.as_bytes();
     let mut i = bytes.len();
 
-    // Consume any partial identifier typed after the dot
+    // Consume any partial identifier typed after the dot.
     while i > 0 && is_ident_continue(bytes[i - 1] as char) {
         i -= 1;
     }
@@ -168,34 +170,61 @@ pub fn dot_prefix_before_offset(text: &str, offset: usize) -> Option<(String, St
     }
     let partial = prefix[i..].to_string();
 
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
     if i == 0 || bytes[i - 1] != b'.' {
         return None;
     }
     let dot_pos = i - 1;
-    // Ignore `..` and `..=` range operators
+    // Ignore `..` and `..=` range operators.
     if dot_pos > 0 && bytes[dot_pos - 1] == b'.' {
         return None;
     }
 
-    // Walk backward across chained identifiers and dots (skipping simple `()` call suffixes)
-    let mut start = dot_pos;
-    let mut depth = 0i32;
-    while start > 0 {
-        let ch = bytes[start - 1] as char;
-        if ch == ')' {
-            depth += 1;
-            start -= 1;
-        } else if ch == '(' && depth > 0 {
-            depth -= 1;
-            start -= 1;
-        } else if depth > 0 || is_ident_continue(ch) || ch == '.' || ch == '#' {
-            start -= 1;
-        } else {
-            break;
-        }
+    let mut end = dot_pos;
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
     }
 
-    let receiver = prefix[start..dot_pos].trim().to_string();
+    // Walk backward over a receiver expression: identifiers, dot chains,
+    // calls, indexing, struct literals, and parenthesised expressions.
+    let mut start = end;
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut brace_depth = 0i32;
+    while start > 0 {
+        let ch = bytes[start - 1] as char;
+        match ch {
+            ')' => paren_depth += 1,
+            '(' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            ']' => bracket_depth += 1,
+            '[' => {
+                if bracket_depth == 0 {
+                    break;
+                }
+                bracket_depth -= 1;
+            }
+            '}' => brace_depth += 1,
+            '{' => {
+                if brace_depth == 0 {
+                    break;
+                }
+                brace_depth -= 1;
+            }
+            _ if paren_depth > 0 || bracket_depth > 0 || brace_depth > 0 => {}
+            _ if is_ident_continue(ch) || ch == '.' || ch == '#' => {}
+            _ => break,
+        }
+        start -= 1;
+    }
+
+    let receiver = prefix[start..end].trim().to_string();
     Some((receiver, partial))
 }
 
@@ -217,6 +246,18 @@ mod tests {
 
     #[test]
     fn dot_prefix_extracts_chain() {
+        assert_eq!(
+            dot_prefix_before_offset("pts[0].", 7),
+            Some(("pts[0]".to_string(), String::new()))
+        );
+        assert_eq!(
+            dot_prefix_before_offset("(a + b).x", 9),
+            Some(("(a + b)".to_string(), "x".to_string()))
+        );
+        assert_eq!(
+            dot_prefix_before_offset("pt . ", 5),
+            Some(("pt".to_string(), String::new()))
+        );
         let src = "let x = std.sys.Fs.re";
         assert_eq!(
             dot_prefix_before_offset(src, src.len()),

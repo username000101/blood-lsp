@@ -1,6 +1,6 @@
 use tower_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position};
 
-use crate::stdlib::{lookup_keyword, lookup_std_entry, methods_for_type, ATTR_DOCS};
+use crate::stdlib::{current_std_index, lookup_keyword, methods_for_type, ATTR_DOCS};
 use crate::text::{dot_prefix_before_offset, qualified_path_at_offset, word_at_offset};
 use crate::workspace::{DocumentState, Workspace};
 
@@ -73,7 +73,7 @@ pub fn provide_local_hover(
 
     // 2. Qualified stdlib path hover (`std.sys.Fs.read_text`, `std.sys.Host`, ...)
     if let Some((qpath, q_start, q_end)) = qualified_path_at_offset(&doc.text, offset) {
-        if let Some(entry) = lookup_std_entry(&qpath) {
+        if let Some(entry) = current_std_index().lookup(&qpath) {
             let value = format!(
                 "```blood\n{}: {}\n```\n\n{}",
                 entry.path, entry.detail, entry.doc

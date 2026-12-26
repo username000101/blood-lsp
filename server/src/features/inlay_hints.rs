@@ -82,7 +82,11 @@ pub fn provide_inlay_hints(
                 continue;
             };
 
-            let skip = usize::from(call.receiver.is_some() && decl.kind == DeclKind::Method);
+            let skip = if call.receiver.is_some() {
+                decl.implicit_receiver_params()
+            } else {
+                0
+            };
             for (arg, param) in call.args.iter().zip(decl.params.iter().skip(skip)) {
                 let arg_clean = arg
                     .text

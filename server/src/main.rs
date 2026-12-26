@@ -97,5 +97,11 @@ async fn main() {
 
     let (service, socket) =
         LspService::new(|client| BloodLanguageServer::new(client, config.clone()));
-    Server::new(stdin, stdout, socket).serve(service).await;
+    // Process messages sequentially: document lifecycle notifications and the
+    // requests that depend on them must not overtake each other on the way to
+    // the upstream compiler. Upstream requests are timeout-bounded.
+    Server::new(stdin, stdout, socket)
+        .concurrency_level(1)
+        .serve(service)
+        .await;
 }

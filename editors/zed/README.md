@@ -26,8 +26,8 @@ cargo install --path ../../server
 ## Build the WASM extension manually
 
 ```sh
-rustup target add wasm32-wasip1
-cargo build --target wasm32-wasip1 --release
+rustup target add wasm32-wasip2
+cargo build --target wasm32-wasip2 --release
 ```
 
 ## Zed Settings (`settings.json`)
