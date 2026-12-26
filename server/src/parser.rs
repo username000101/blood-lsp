@@ -113,6 +113,9 @@ pub struct Decl {
     pub signature: String,
     pub params: Vec<ParamDecl>,
     pub generic_bounds: Vec<(String, Vec<String>)>,
+    pub modifiers: Vec<String>,
+    pub impl_trait: Option<String>,
+    pub impl_target: Option<String>,
     pub return_type: Option<String>,
     pub needs: Vec<String>,
     pub fails: Vec<String>,
@@ -123,6 +126,14 @@ pub struct Decl {
     pub end: usize,
     pub name_start: usize,
     pub name_end: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeclContext {
+    pub receiver_type: Option<String>,
+    pub generic_bounds: Vec<(String, Vec<String>)>,
+    pub impl_trait: Option<String>,
+    pub impl_target: Option<String>,
 }
 
 impl Decl {
@@ -792,7 +803,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
     // Walk top-level & impl-level declarations
     let mut ci = 0usize;
     let mut brace_depth = 0i32;
-    let mut decl_block_stack: Vec<(i32, String)> = Vec::new();
+    let mut decl_block_stack: Vec<(i32, DeclContext)> = Vec::new();
     let mut scope_stack: Vec<(usize, usize)> = vec![(0, src.len())];
 
     while ci < code_indices.len() {
@@ -801,7 +812,9 @@ pub fn parse_document(src: &str) -> ParsedDoc {
 
         if tok.text == "{" {
             if brace_depth > 0 {
-                for binding in parse_closure_bindings(&tokens, &code_indices, &brace_matches, ci) {
+                for binding in
+                    parse_closure_bindings(src, &tokens, &code_indices, &brace_matches, ci)
+                {
                     push_local(&mut locals, binding);
                 }
             }
@@ -868,6 +881,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
             // Skip leading attributes, including qualified forms such as
             // `@std.Json(omit_empty)`, plus visibility/modifiers in either order.
             let mut visibility = None;
+            let mut modifiers = Vec::new();
             loop {
                 if j < code_indices.len() && tokens[code_indices[j]].kind == TokenKind::Attribute {
                     j += 1;
@@ -898,6 +912,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                         "linear" | "shareable" | "extern" | "default"
                     )
                 {
+                    modifiers.push(tokens[code_indices[j]].text.clone());
                     j += 1;
                     continue;
                 }
@@ -908,7 +923,10 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                 let kw = tokens[code_indices[j]].text.as_str();
                 let doc = collect_preceding_doc(&tokens, code_indices[decl_start_ci]);
                 let start_byte = tokens[code_indices[decl_start_ci]].start;
-                let current_block_ty = decl_block_stack.last().map(|(_, ty)| ty.clone());
+                let current_context = decl_block_stack
+                    .last()
+                    .map(|(_, ctx)| ctx.clone())
+                    .unwrap_or_default();
 
                 match kw {
                     "fn" => {
@@ -922,7 +940,8 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                             visibility,
                             doc,
                             namespace.clone(),
-                            current_block_ty,
+                            current_context,
+                            modifiers.clone(),
                         ) {
                             decls.push(decl);
                             // Step into body to collect locals and calls rather than jumping past it
@@ -941,6 +960,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                             visibility,
                             doc,
                             namespace.clone(),
+                            modifiers.clone(),
                         ) {
                             decls.push(decl);
                             ci = next_ci;
@@ -958,6 +978,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                             visibility,
                             doc,
                             namespace.clone(),
+                            modifiers.clone(),
                         ) {
                             decls.push(decl);
                             ci = next_ci;
@@ -971,7 +992,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                             "layer" => DeclKind::Layer,
                             _ => DeclKind::Bundle,
                         };
-                        if let Some((decl, receiver_ty, open_brace_ci, next_ci)) =
+                        if let Some((decl, context, open_brace_ci, next_ci)) =
                             parse_simple_named_block_decl(
                                 src,
                                 &tokens,
@@ -990,7 +1011,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                                 // Methods and associated items inside trait,
                                 // service, and layer blocks are declarations
                                 // too, just like methods inside `impl`.
-                                decl_block_stack.push((brace_depth + 1, receiver_ty));
+                                decl_block_stack.push((brace_depth + 1, context));
                                 ci = open_ci;
                             } else {
                                 ci = next_ci;
@@ -999,7 +1020,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                         }
                     }
                     "impl" if brace_depth == 0 => {
-                        if let Some((decl, target_ty, open_brace_ci)) = parse_impl_header(
+                        if let Some((decl, context, open_brace_ci)) = parse_impl_header(
                             src,
                             &tokens,
                             &code_indices,
@@ -1011,7 +1032,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                         ) {
                             decls.push(decl);
                             if let Some(open_ci) = open_brace_ci {
-                                decl_block_stack.push((brace_depth + 1, target_ty));
+                                decl_block_stack.push((brace_depth + 1, context));
                                 ci = open_ci;
                                 continue;
                             }
@@ -1075,6 +1096,7 @@ pub fn parse_document(src: &str) -> ParsedDoc {
                 push_local(&mut locals, binding);
             } else {
                 for binding in parse_let_pattern_bindings(
+                    src,
                     &tokens,
                     &code_indices,
                     ci,
@@ -1085,17 +1107,17 @@ pub fn parse_document(src: &str) -> ParsedDoc {
             }
         }
         if brace_depth > 0 && tok.kind == TokenKind::Keyword && tok.text == "for" {
-            for binding in parse_for_bindings(&tokens, &code_indices, &brace_matches, ci) {
+            for binding in parse_for_bindings(src, &tokens, &code_indices, &brace_matches, ci) {
                 push_local(&mut locals, binding);
             }
         }
         if brace_depth > 0 && tok.kind == TokenKind::Keyword && tok.text == "match" {
-            for binding in parse_match_bindings(&tokens, &code_indices, &brace_matches, ci) {
+            for binding in parse_match_bindings(src, &tokens, &code_indices, &brace_matches, ci) {
                 push_local(&mut locals, binding);
             }
         }
         if brace_depth > 0 && tok.kind == TokenKind::Keyword && tok.text == "if" {
-            for binding in parse_if_is_bindings(&tokens, &code_indices, &brace_matches, ci) {
+            for binding in parse_if_is_bindings(src, &tokens, &code_indices, &brace_matches, ci) {
                 push_local(&mut locals, binding);
             }
         }
@@ -1379,7 +1401,8 @@ fn parse_fn_decl(
     visibility: Option<String>,
     doc: Option<String>,
     namespace: Option<String>,
-    current_block_ty: Option<String>,
+    context: DeclContext,
+    modifiers: Vec<String>,
 ) -> Option<(Decl, usize)> {
     let mut j = fn_ci + 1;
     if j >= code_indices.len() {
@@ -1388,7 +1411,7 @@ fn parse_fn_decl(
 
     // Handle `fn name(...)`, `fn Type.method(...)`, qualified receivers such
     // as `fn std.Point.norm(...)`, and generic receivers (`fn Vec<T>.push(...)`).
-    let mut receiver_type = current_block_ty;
+    let mut receiver_type = context.receiver_type.clone();
     let mut generic_bounds = Vec::new();
     let mut segments = Vec::new();
     loop {
@@ -1582,6 +1605,18 @@ fn parse_fn_decl(
         DeclKind::Function
     };
 
+    let mut merged_bounds = context.generic_bounds.clone();
+    for (name, bounds) in generic_bounds {
+        if let Some((_, existing)) = merged_bounds.iter_mut().find(|(n, _)| *n == name) {
+            for bound in bounds {
+                if !existing.contains(&bound) {
+                    existing.push(bound);
+                }
+            }
+        } else {
+            merged_bounds.push((name, bounds));
+        }
+    }
     let decl = Decl {
         name: name_tok.text.clone(),
         receiver_type,
@@ -1590,7 +1625,10 @@ fn parse_fn_decl(
         visibility,
         signature,
         params,
-        generic_bounds,
+        generic_bounds: merged_bounds,
+        modifiers,
+        impl_trait: context.impl_trait.clone(),
+        impl_target: context.impl_target.clone(),
         return_type,
         needs,
         fails,
@@ -1705,6 +1743,7 @@ fn parse_struct_decl(
     visibility: Option<String>,
     doc: Option<String>,
     namespace: Option<String>,
+    modifiers: Vec<String>,
 ) -> Option<(Decl, usize)> {
     let name_ci = kw_ci + 1;
     if name_ci >= code_indices.len() {
@@ -1712,8 +1751,11 @@ fn parse_struct_decl(
     }
     let name_tok = &tokens[code_indices[name_ci]];
     let mut k = name_ci + 1;
+    let mut generic_bounds = Vec::new();
     if k < code_indices.len() && tokens[code_indices[k]].text == "<" {
+        let open_ci = k;
         k = skip_balanced(tokens, code_indices, k, "<", ">");
+        generic_bounds = parse_generic_bounds(src, tokens, code_indices, open_ci, k);
     }
 
     let mut fields = Vec::new();
@@ -1744,7 +1786,10 @@ fn parse_struct_decl(
             visibility,
             signature,
             params: Vec::new(),
-            generic_bounds: Vec::new(),
+            generic_bounds,
+            modifiers,
+            impl_trait: None,
+            impl_target: None,
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
@@ -1888,6 +1933,7 @@ fn parse_enum_decl(
     visibility: Option<String>,
     doc: Option<String>,
     namespace: Option<String>,
+    modifiers: Vec<String>,
 ) -> Option<(Decl, usize)> {
     let name_ci = kw_ci + 1;
     if name_ci >= code_indices.len() {
@@ -1895,8 +1941,11 @@ fn parse_enum_decl(
     }
     let name_tok = &tokens[code_indices[name_ci]];
     let mut k = name_ci + 1;
+    let mut generic_bounds = Vec::new();
     if k < code_indices.len() && tokens[code_indices[k]].text == "<" {
+        let open_ci = k;
         k = skip_balanced(tokens, code_indices, k, "<", ">");
+        generic_bounds = parse_generic_bounds(src, tokens, code_indices, open_ci, k);
     }
 
     let mut variants = Vec::new();
@@ -1962,7 +2011,10 @@ fn parse_enum_decl(
             visibility,
             signature,
             params: Vec::new(),
-            generic_bounds: Vec::new(),
+            generic_bounds,
+            modifiers,
+            impl_trait: None,
+            impl_target: None,
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
@@ -1990,7 +2042,7 @@ fn parse_simple_named_block_decl(
     visibility: Option<String>,
     doc: Option<String>,
     namespace: Option<String>,
-) -> Option<(Decl, String, Option<usize>, usize)> {
+) -> Option<(Decl, DeclContext, Option<usize>, usize)> {
     let name_ci = kw_ci + 1;
     if name_ci >= code_indices.len() {
         return None;
@@ -2024,6 +2076,12 @@ fn parse_simple_named_block_decl(
         break;
     }
     let decl_name = name_parts.join(".");
+    let mut generic_bounds = Vec::new();
+    if k < code_indices.len() && tokens[code_indices[k]].text == "<" {
+        let open_ci = k;
+        k = skip_balanced(tokens, code_indices, k, "<", ">");
+        generic_bounds = parse_generic_bounds(src, tokens, code_indices, open_ci, k);
+    }
 
     let mut receiver_ty = name_parts.last().cloned().unwrap_or_default();
 
@@ -2075,6 +2133,24 @@ fn parse_simple_named_block_decl(
         }
     }
 
+    if kind == DeclKind::Trait {
+        if let Some(colon) = colon_ci {
+            let end_ci = k;
+            if end_ci > colon + 1 {
+                let start = tokens[code_indices[colon + 1]].start;
+                let end = tokens[code_indices[end_ci - 1]].end;
+                let bounds: Vec<String> = src[start..end]
+                    .split('+')
+                    .map(|bound| bound.trim().to_string())
+                    .filter(|bound| !bound.is_empty())
+                    .collect();
+                if !bounds.is_empty() {
+                    generic_bounds.push(("Self".to_string(), bounds));
+                }
+            }
+        }
+    }
+
     let mut end_byte = name_tok.end;
     let sig_end;
     let open_brace_ci;
@@ -2103,7 +2179,10 @@ fn parse_simple_named_block_decl(
             visibility,
             signature: collapse_ws(src[start_byte..sig_end].trim()),
             params: Vec::new(),
-            generic_bounds: Vec::new(),
+            generic_bounds: generic_bounds.clone(),
+            modifiers: Vec::new(),
+            impl_trait: None,
+            impl_target: None,
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
@@ -2115,7 +2194,12 @@ fn parse_simple_named_block_decl(
             name_start: name_tok.start,
             name_end: name_tok.end,
         },
-        receiver_ty,
+        DeclContext {
+            receiver_type: Some(receiver_ty),
+            generic_bounds,
+            impl_trait: None,
+            impl_target: None,
+        },
         open_brace_ci,
         k,
     ))
@@ -2131,10 +2215,13 @@ fn parse_impl_header(
     start_byte: usize,
     doc: Option<String>,
     namespace: Option<String>,
-) -> Option<(Decl, String, Option<usize>)> {
+) -> Option<(Decl, DeclContext, Option<usize>)> {
     let mut k = kw_ci + 1;
+    let mut generic_bounds = Vec::new();
     if k < code_indices.len() && tokens[code_indices[k]].text == "<" {
+        let open_ci = k;
         k = skip_balanced(tokens, code_indices, k, "<", ">");
+        generic_bounds = parse_generic_bounds(src, tokens, code_indices, open_ci, k);
     }
     let header_start = k;
     let mut target_tok = None;
@@ -2164,6 +2251,27 @@ fn parse_impl_header(
     } else {
         target_tok.text.clone()
     };
+    let (impl_trait, impl_target) = match header_name.split_once(" for ") {
+        Some((trait_name, target)) => (
+            Some(trait_name.trim().to_string()),
+            Some(target.trim().to_string()),
+        ),
+        None => (None, Some(header_name.clone())),
+    };
+    let receiver_type = impl_target
+        .as_deref()
+        .map(|target| {
+            target
+                .split('<')
+                .next()
+                .unwrap_or(target)
+                .rsplit('.')
+                .next()
+                .unwrap_or(target)
+                .trim()
+                .to_string()
+        })
+        .filter(|target| !target.is_empty());
 
     Some((
         Decl {
@@ -2174,7 +2282,10 @@ fn parse_impl_header(
             visibility: None,
             signature: collapse_ws(src[start_byte..sig_end].trim()),
             params: Vec::new(),
-            generic_bounds: Vec::new(),
+            generic_bounds: generic_bounds.clone(),
+            modifiers: Vec::new(),
+            impl_trait: impl_trait.clone(),
+            impl_target: impl_target.clone(),
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
@@ -2186,7 +2297,12 @@ fn parse_impl_header(
             name_start: target_tok.start,
             name_end: target_tok.end,
         },
-        target_tok.text.clone(),
+        DeclContext {
+            receiver_type,
+            generic_bounds,
+            impl_trait,
+            impl_target,
+        },
         open_brace_ci,
     ))
 }
@@ -2231,6 +2347,9 @@ fn parse_line_decl(
             signature: collapse_ws(src[start_byte..end_byte].trim()),
             params: Vec::new(),
             generic_bounds: Vec::new(),
+            modifiers: Vec::new(),
+            impl_trait: None,
+            impl_target: None,
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
@@ -2291,6 +2410,9 @@ fn parse_test_decl(
             signature,
             params: Vec::new(),
             generic_bounds: Vec::new(),
+            modifiers: Vec::new(),
+            impl_trait: None,
+            impl_target: None,
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
@@ -2397,6 +2519,7 @@ fn push_local(locals: &mut Vec<LocalBinding>, binding: LocalBinding) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pattern_bindings(
     tokens: &[Token],
     code_indices: &[usize],
@@ -2404,6 +2527,8 @@ fn pattern_bindings(
     end_ci: usize,
     scope: (usize, usize),
     decl_start: usize,
+    inferred_type: Option<String>,
+    rhs_expr: String,
 ) -> Vec<LocalBinding> {
     let mut out = Vec::new();
     for ci in start_ci..end_ci.min(code_indices.len()) {
@@ -2426,14 +2551,14 @@ fn pattern_bindings(
         let next = code_indices.get(ci + 1).map(|&n| tokens[n].text.as_str());
         // `.Variant` segments and struct-pattern field labels are not bindings;
         // shorthand fields (`Point { x, y }`) are.
-        if prev == Some(".") || next == Some(":") {
+        if prev == Some(".") || (next == Some(":") && inferred_type.is_none()) {
             continue;
         }
         out.push(LocalBinding {
             name: tok.text.clone(),
             explicit_type: None,
-            inferred_type: None,
-            rhs_expr: String::new(),
+            inferred_type: inferred_type.clone(),
+            rhs_expr: rhs_expr.clone(),
             start: decl_start,
             end: tok.end,
             name_start: tok.start,
@@ -2477,6 +2602,7 @@ fn brace_scope(
 }
 
 fn parse_let_pattern_bindings(
+    src: &str,
     tokens: &[Token],
     code_indices: &[usize],
     let_ci: usize,
@@ -2495,6 +2621,19 @@ fn parse_let_pattern_bindings(
         }
         end += 1;
     }
+    let rhs_expr = if end < code_indices.len() && tokens[code_indices[end]].text == "=" {
+        let start = tokens[code_indices[end]].end;
+        let line_end = src[start..]
+            .find('\n')
+            .map(|o| start + o)
+            .unwrap_or(src.len());
+        format!(
+            "pattern:{}",
+            src[start..line_end].trim().trim_end_matches(';')
+        )
+    } else {
+        String::new()
+    };
     pattern_bindings(
         tokens,
         code_indices,
@@ -2502,10 +2641,13 @@ fn parse_let_pattern_bindings(
         end,
         scope,
         tokens[code_indices[let_ci]].start,
+        None,
+        rhs_expr,
     )
 }
 
 fn parse_for_bindings(
+    src: &str,
     tokens: &[Token],
     code_indices: &[usize],
     brace_matches: &std::collections::HashMap<usize, usize>,
@@ -2532,6 +2674,9 @@ fn parse_for_bindings(
     let Some(body_ci) = find_body_brace(tokens, code_indices, in_ci + 1) else {
         return Vec::new();
     };
+    let iterable = src[tokens[code_indices[in_ci]].end..tokens[code_indices[body_ci]].start]
+        .trim()
+        .to_string();
     pattern_bindings(
         tokens,
         code_indices,
@@ -2539,10 +2684,13 @@ fn parse_for_bindings(
         in_ci,
         brace_scope(tokens, code_indices, brace_matches, body_ci),
         tokens[code_indices[for_ci]].start,
+        None,
+        format!("for:{iterable}"),
     )
 }
 
 fn parse_closure_bindings(
+    src: &str,
     tokens: &[Token],
     code_indices: &[usize],
     brace_matches: &std::collections::HashMap<usize, usize>,
@@ -2609,6 +2757,13 @@ fn parse_closure_bindings(
                 name_ci += 1;
             }
             if name_ci < ci {
+                let inferred_type = (name_ci + 2 < ci
+                    && tokens[code_indices[name_ci + 1]].text == ":")
+                    .then(|| {
+                        let start = tokens[code_indices[name_ci + 2]].start;
+                        let end = tokens[code_indices[ci - 1]].end;
+                        src[start..end].trim().to_string()
+                    });
                 bindings.extend(pattern_bindings(
                     tokens,
                     code_indices,
@@ -2616,6 +2771,8 @@ fn parse_closure_bindings(
                     name_ci + 1,
                     brace_scope(tokens, code_indices, brace_matches, open_ci),
                     tokens[code_indices[open_ci]].start,
+                    inferred_type,
+                    String::new(),
                 ));
             }
             segment_start = ci + 1;
@@ -2625,6 +2782,7 @@ fn parse_closure_bindings(
 }
 
 fn parse_match_bindings(
+    src: &str,
     tokens: &[Token],
     code_indices: &[usize],
     brace_matches: &std::collections::HashMap<usize, usize>,
@@ -2637,6 +2795,9 @@ fn parse_match_bindings(
         return Vec::new();
     };
 
+    let scrutinee = src[tokens[code_indices[match_ci]].end..tokens[code_indices[body_ci]].start]
+        .trim()
+        .to_string();
     let mut bindings = Vec::new();
     let mut arm_start = body_ci + 1;
     let mut ci = arm_start;
@@ -2675,6 +2836,8 @@ fn parse_match_bindings(
                     ci,
                     scope,
                     tokens[code_indices[arm_start.min(close_ci)]].start,
+                    None,
+                    format!("pattern:{scrutinee}"),
                 ));
                 arm_start = arm_end + 1;
                 ci = arm_end;
@@ -2690,6 +2853,7 @@ fn parse_match_bindings(
 }
 
 fn parse_if_is_bindings(
+    src: &str,
     tokens: &[Token],
     code_indices: &[usize],
     brace_matches: &std::collections::HashMap<usize, usize>,
@@ -2719,6 +2883,9 @@ fn parse_if_is_bindings(
             break;
         }
     }
+    let scrutinee = src[tokens[code_indices[if_ci]].end..tokens[code_indices[is_ci]].start]
+        .trim()
+        .to_string();
     pattern_bindings(
         tokens,
         code_indices,
@@ -2726,6 +2893,8 @@ fn parse_if_is_bindings(
         pattern_end,
         brace_scope(tokens, code_indices, brace_matches, body_ci),
         tokens[code_indices[if_ci]].start,
+        None,
+        format!("pattern:{scrutinee}"),
     )
 }
 

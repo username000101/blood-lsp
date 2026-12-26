@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -377,10 +378,72 @@ impl Workspace {
         let clean = strip_generic_and_view(type_name);
         let short = clean.rsplit('.').next().unwrap_or(clean);
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for entry in self.docs.iter() {
             for d in &entry.value().parsed.decls {
-                if d.kind == DeclKind::Method && d.receiver_type.as_deref() == Some(short) {
+                if d.kind == DeclKind::Method
+                    && d.receiver_type.as_deref() == Some(short)
+                    && seen.insert((entry.key().clone(), d.name.clone(), d.start))
+                {
                     out.push((entry.key().clone(), d.clone()));
+                }
+            }
+        }
+        // Trait methods for concrete types: `impl Named for Point` makes
+        // `Named.name` callable as `point.name()`, even though the trait
+        // declaration's receiver is `Named`, not `Point`.
+        for trait_name in self.impl_traits_for_type(type_name) {
+            for entry in self.docs.iter() {
+                for d in &entry.value().parsed.decls {
+                    if d.kind == DeclKind::Method
+                        && d.receiver_type.as_deref() == Some(trait_name.as_str())
+                        && seen.insert((entry.key().clone(), d.name.clone(), d.start))
+                    {
+                        out.push((entry.key().clone(), d.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn impl_traits_for_type(&self, type_name: &str) -> Vec<String> {
+        let clean = strip_generic_and_view(type_name);
+        let short = clean.rsplit('.').next().unwrap_or(clean);
+        let mut out = Vec::new();
+        for entry in self.docs.iter() {
+            for d in &entry.value().parsed.decls {
+                if d.kind != DeclKind::Impl {
+                    continue;
+                }
+                let Some(target) = d.impl_target.as_deref() else {
+                    continue;
+                };
+                let target_base = strip_generic_and_view(target);
+                let target_short = target_base.rsplit('.').next().unwrap_or(target_base);
+                if target_short != short {
+                    continue;
+                }
+                if let Some(trait_name) = d.impl_trait.as_deref() {
+                    let trait_base = strip_generic_and_view(trait_name);
+                    let trait_short = trait_base.rsplit('.').next().unwrap_or(trait_base);
+                    if !out.iter().any(|name: &String| name == trait_short) {
+                        out.push(trait_short.to_string());
+                    }
+                }
+            }
+        }
+        // `@derive(Eq, Show)` creates impls without an `impl` block.
+        if let Some((_, decl)) = self.find_type_decl(type_name) {
+            if let Some(start) = decl.signature.find("@derive(") {
+                if let Some(end) = decl.signature[start..].find(')') {
+                    for trait_name in decl.signature[start + 8..start + end].split(',') {
+                        let trait_name = trait_name.trim();
+                        let short = trait_name.rsplit('.').next().unwrap_or(trait_name);
+                        if !short.is_empty() && !out.iter().any(|name| name == short) {
+                            out.push(short.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -394,40 +457,111 @@ impl Workspace {
         expr: &str,
         offset: usize,
     ) -> Option<String> {
-        let trimmed = expr.trim();
+        self.infer_expr_type_inner(doc, expr, offset, 0)
+    }
+
+    fn infer_expr_type_inner(
+        &self,
+        doc: &DocumentState,
+        expr: &str,
+        offset: usize,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
+        let trimmed = expr
+            .trim()
+            .trim_end_matches('?')
+            .trim()
+            .strip_prefix("move ")
+            .or_else(|| expr.trim().strip_prefix("mut "))
+            .unwrap_or(expr.trim())
+            .trim();
         if trimmed.is_empty() {
             return None;
         }
-        // Parenthesised receiver: `(expr)`.
-        if trimmed.starts_with('(') && trimmed.ends_with(')') {
-            return self.infer_expr_type(doc, &trimmed[1..trimmed.len() - 1], offset);
+        if trimmed.starts_with('(') && trimmed.ends_with(')') && matching_outer_parens(trimmed) {
+            return self.infer_expr_type_inner(
+                doc,
+                &trimmed[1..trimmed.len() - 1],
+                offset,
+                depth + 1,
+            );
+        }
+        if let Some(inner) = trimmed.strip_prefix("try ") {
+            return self.infer_expr_type_inner(doc, inner, offset, depth + 1);
+        }
+        // `a ?? b`: prefer the left type when it is known.
+        if let Some((left, right)) = split_top_level_once(trimmed, "??") {
+            return self
+                .infer_expr_type_inner(doc, left, offset, depth + 1)
+                .or_else(|| self.infer_expr_type_inner(doc, right, offset, depth + 1));
         }
         // Indexed receiver: `xs[i]`, `map[key]`.
         if trimmed.ends_with(']') {
             if let Some(open) = matching_open_bracket(trimmed) {
-                if let Some(base_ty) = self.infer_expr_type(doc, &trimmed[..open], offset) {
+                if let Some(base_ty) =
+                    self.infer_expr_type_inner(doc, &trimmed[..open], offset, depth + 1)
+                {
                     if let Some(elem) = element_type(&base_ty) {
                         return Some(elem);
                     }
                 }
             }
         }
-        // Check local variable bindings first
-        if let Some(local) = doc.parsed.find_local_at(trimmed, offset) {
-            if let Some(ty) = &local.inferred_type {
-                return Some(ty.clone());
-            }
-            // Try inferring from RHS function call return type
-            if let Some(call_name) = extract_callee_name(&local.rhs_expr) {
-                if let Some((_, decl)) = self.find_decls_by_name(&call_name, Some(&doc.uri)).first()
-                {
-                    if let Some(ret) = &decl.return_type {
-                        return Some(ret.clone());
+        // Tuple index: `pair.0`.
+        if let Some((base, index)) = trimmed.rsplit_once('.') {
+            if let Ok(index) = index.parse::<usize>() {
+                if let Some(base_ty) = self.infer_expr_type_inner(doc, base, offset, depth + 1) {
+                    let base_ty = base_ty.trim();
+                    if base_ty.starts_with('(') && base_ty.ends_with(')') {
+                        let parts = split_generic_args(&base_ty[1..base_ty.len() - 1]);
+                        if let Some(part) = parts.get(index) {
+                            return Some(part.clone());
+                        }
                     }
                 }
             }
         }
-        // Check enclosing function parameters
+        // Local bindings, including inference through the RHS expression.
+        if let Some(local) = doc.parsed.find_local_at(trimmed, offset) {
+            if let Some(ty) = &local.inferred_type {
+                if !ty.contains('_') {
+                    return Some(ty.clone());
+                }
+            }
+            if let Some(iterable) = local.rhs_expr.strip_prefix("for:") {
+                if let Some(iterable_ty) =
+                    self.infer_expr_type_inner(doc, iterable, local.start, depth + 1)
+                {
+                    if let Some(elem) = element_type(&iterable_ty) {
+                        return Some(elem);
+                    }
+                    if iterable_ty.trim() == "str" {
+                        return Some("u8".to_string());
+                    }
+                }
+            } else if let Some(scrutinee) = local.rhs_expr.strip_prefix("pattern:") {
+                if let Some(scrutinee_ty) =
+                    self.infer_expr_type_inner(doc, scrutinee, local.start, depth + 1)
+                {
+                    if let Some(payload) = element_type(&scrutinee_ty) {
+                        return Some(payload);
+                    }
+                }
+            } else if !local.rhs_expr.is_empty() {
+                if let Some(ty) =
+                    self.infer_expr_type_inner(doc, &local.rhs_expr, local.start, depth + 1)
+                {
+                    return Some(ty);
+                }
+            }
+            if let Some(ty) = &local.inferred_type {
+                return Some(ty.clone());
+            }
+        }
+        // Enclosing function parameters.
         if let Some(enclosing) = doc.parsed.enclosing_fn(offset) {
             if let Some(param) = enclosing.params.iter().find(|p| p.name == trimmed) {
                 if !param.ty.is_empty() {
@@ -435,33 +569,316 @@ impl Workspace {
                 }
             }
         }
-        // Check literal or constructor
         if let Some(ty) = crate::parser::infer_literal_type(trimmed) {
             return Some(ty);
         }
-        // Check direct function call `foo(...)`
-        if let Some(call_name) = extract_callee_name(trimmed) {
-            if let Some((_, decl)) = self.find_decls_by_name(&call_name, Some(&doc.uri)).first() {
-                if let Some(ret) = &decl.return_type {
-                    return Some(ret.clone());
-                }
-            }
-        }
-        // Check chained field access `a.b`
-        if let Some((base, field)) = trimmed.rsplit_once('.') {
-            if let Some(base_ty) = self.infer_expr_type(doc, base, offset) {
-                if let Some((_, struct_decl)) = self.find_type_decl(&base_ty) {
-                    if let Some(f) = struct_decl.fields.iter().find(|f| f.name == field) {
-                        return Some(f.ty.clone());
+        // Method call chain: `receiver.method(args)`.
+        if trimmed.ends_with(')') {
+            if let Some(open) = matching_open_paren(trimmed) {
+                let head = trimmed[..open].trim();
+                if let Some((receiver, method)) = split_last_top_level_dot(head) {
+                    if let Some(receiver_ty) =
+                        self.infer_expr_type_inner(doc, receiver, offset, depth + 1)
+                    {
+                        let args = split_call_args(&trimmed[open + 1..trimmed.len() - 1]);
+                        if let Some(ret) =
+                            self.method_return_type(doc, &receiver_ty, method, &args, offset, depth)
+                        {
+                            return Some(ret);
+                        }
                     }
                 }
+                // Free/associated call: `foo(args)`, `demo.foo(args)`, `Point.new(args)`.
+                if let Some(ret) = self.call_return_type(doc, head, trimmed, offset, depth) {
+                    return Some(ret);
+                }
             }
         }
-        // Check if `trimmed` is itself a type name
+        // Field access with generic substitution: `boxed.value` where
+        // `boxed: Box<Point>` and `value: T` gives `Point`.
+        if let Some((base, field)) = split_last_top_level_dot(trimmed) {
+            if let Some(base_ty) = self.infer_expr_type_inner(doc, base, offset, depth + 1) {
+                if let Some((_, struct_decl)) = self.find_type_decl(&base_ty) {
+                    if let Some(f) = struct_decl.fields.iter().find(|f| f.name == field) {
+                        let subst = generic_substitution(&struct_decl.generic_bounds, &base_ty);
+                        return Some(substitute_type(&f.ty, &subst));
+                    }
+                }
+                // Enum variant payload accessed through a value is not a
+                // field in Blood; only struct fields resolve here.
+            }
+        }
         if self.find_type_decl(trimmed).is_some() {
             return Some(trimmed.to_string());
         }
         None
+    }
+
+    fn method_return_type(
+        &self,
+        doc: &DocumentState,
+        receiver_ty: &str,
+        method: &str,
+        args: &[String],
+        offset: usize,
+        depth: usize,
+    ) -> Option<String> {
+        let mut candidates = self.find_methods_for_type(receiver_ty);
+        // Generic receiver: methods come from its trait bounds.
+        if let Some(enclosing) = doc.parsed.enclosing_fn(offset) {
+            let generic_name = strip_generic_and_view(receiver_ty)
+                .rsplit('.')
+                .next()
+                .unwrap_or(receiver_ty);
+            for (name, bounds) in &enclosing.generic_bounds {
+                if name == generic_name {
+                    for bound in bounds {
+                        candidates.extend(self.find_methods_for_type(bound));
+                    }
+                }
+            }
+        }
+        let (_, decl) = candidates.into_iter().find(|(_, d)| d.name == method)?;
+        let ret = decl.return_type.clone()?;
+        let mut subst = HashMap::new();
+        subst.insert("Self".to_string(), receiver_ty.to_string());
+        if let Some((_, type_decl)) = self.find_type_decl(receiver_ty) {
+            subst.extend(generic_substitution(&type_decl.generic_bounds, receiver_ty));
+        }
+        subst.extend(self.generic_substitution_from_args(doc, &decl, args, offset, depth));
+        Some(substitute_type(&ret, &subst))
+    }
+
+    fn call_return_type(
+        &self,
+        doc: &DocumentState,
+        head: &str,
+        expr: &str,
+        offset: usize,
+        depth: usize,
+    ) -> Option<String> {
+        let open = matching_open_paren(expr)?;
+        let args = split_call_args(&expr[open + 1..expr.len() - 1]);
+        let (callee, explicit_generics) = split_explicit_generics(head);
+        let callee_name = callee.rsplit('.').next().unwrap_or(callee).trim();
+        let mut candidates = self.find_decls_by_name(callee_name, Some(&doc.uri));
+        // Prefer a declaration in the namespace named by the callee path.
+        if let Some((namespace, _)) = callee.rsplit_once('.') {
+            candidates.sort_by_key(|(_, d)| {
+                if d.namespace.as_deref() == Some(namespace) {
+                    0
+                } else {
+                    1
+                }
+            });
+        }
+        let (_, decl) = candidates
+            .into_iter()
+            .find(|(_, d)| matches!(d.kind, DeclKind::Function | DeclKind::Method))?;
+        let ret = decl.return_type.clone()?;
+        let mut subst = HashMap::new();
+        for ((name, _), arg) in decl.generic_bounds.iter().zip(explicit_generics.iter()) {
+            subst.insert(name.clone(), arg.clone());
+        }
+        subst.extend(self.generic_substitution_from_args(doc, &decl, &args, offset, depth));
+        Some(substitute_type(&ret, &subst))
+    }
+
+    fn generic_substitution_from_args(
+        &self,
+        doc: &DocumentState,
+        decl: &Decl,
+        args: &[String],
+        offset: usize,
+        depth: usize,
+    ) -> HashMap<String, String> {
+        let mut subst = HashMap::new();
+        if decl.generic_bounds.is_empty() {
+            return subst;
+        }
+        let params = decl.callable_params();
+        for (param, arg) in params.iter().zip(args.iter()) {
+            let Some(arg_ty) = self.infer_expr_type_inner(doc, arg, offset, depth + 1) else {
+                continue;
+            };
+            unify_generic_type(&param.ty, &arg_ty, &decl.generic_bounds, &mut subst);
+        }
+        subst
+    }
+}
+
+fn matching_outer_parens(expr: &str) -> bool {
+    let mut depth = 0i32;
+    for (i, ch) in expr.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && i != expr.len() - 1 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn matching_open_paren(expr: &str) -> Option<usize> {
+    let bytes = expr.as_bytes();
+    let mut depth = 0i32;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_once<'a>(expr: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = expr.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        match bytes[i] as char {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && &expr[i..i + needle.len()] == needle {
+            return Some((expr[..i].trim(), expr[i + needle.len()..].trim()));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_last_top_level_dot(expr: &str) -> Option<(&str, &str)> {
+    let bytes = expr.as_bytes();
+    let mut depth = 0i32;
+    let mut last = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b as char {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth -= 1,
+            '.' if depth == 0 => last = Some(i),
+            _ => {}
+        }
+    }
+    let i = last?;
+    let right = expr[i + 1..].trim();
+    if right.is_empty() || !right.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((expr[..i].trim(), right))
+}
+
+fn split_call_args(args: &str) -> Vec<String> {
+    if args.trim().is_empty() {
+        return Vec::new();
+    }
+    split_generic_args(args)
+}
+
+fn split_explicit_generics(head: &str) -> (&str, Vec<String>) {
+    let head = head.trim();
+    if head.ends_with('>') {
+        if let Some(open) = head.find('<') {
+            return (
+                head[..open].trim(),
+                split_generic_args(&head[open + 1..head.len() - 1]),
+            );
+        }
+    }
+    (head, Vec::new())
+}
+
+pub fn generic_substitution(
+    bounds: &[(String, Vec<String>)],
+    concrete_ty: &str,
+) -> HashMap<String, String> {
+    let mut subst = HashMap::new();
+    let ty = concrete_ty.trim();
+    if let Some(open) = ty.find('<') {
+        if ty.ends_with('>') {
+            let args = split_generic_args(&ty[open + 1..ty.len() - 1]);
+            for ((name, _), arg) in bounds.iter().zip(args.iter()) {
+                subst.insert(name.clone(), arg.clone());
+            }
+        }
+    }
+    subst
+}
+
+pub fn substitute_type(ty: &str, subst: &HashMap<String, String>) -> String {
+    if subst.is_empty() {
+        return ty.to_string();
+    }
+    let mut out = String::new();
+    let mut current = String::new();
+    for ch in ty.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            current.push(ch);
+        } else {
+            if let Some(replacement) = subst.get(&current) {
+                out.push_str(replacement);
+            } else {
+                out.push_str(&current);
+            }
+            current.clear();
+            out.push(ch);
+        }
+    }
+    if let Some(replacement) = subst.get(&current) {
+        out.push_str(replacement);
+    } else {
+        out.push_str(&current);
+    }
+    out
+}
+
+fn unify_generic_type(
+    pattern: &str,
+    concrete: &str,
+    bounds: &[(String, Vec<String>)],
+    subst: &mut HashMap<String, String>,
+) {
+    let pattern = pattern
+        .trim()
+        .strip_prefix("view ")
+        .unwrap_or(pattern.trim());
+    let concrete = concrete
+        .trim()
+        .strip_prefix("view ")
+        .unwrap_or(concrete.trim());
+    if bounds.iter().any(|(name, _)| name == pattern) {
+        subst
+            .entry(pattern.to_string())
+            .or_insert_with(|| concrete.to_string());
+        return;
+    }
+    if let (Some(p_open), Some(c_open)) = (pattern.find('<'), concrete.find('<')) {
+        if pattern.ends_with('>') && concrete.ends_with('>') {
+            let p_args = split_generic_args(&pattern[p_open + 1..pattern.len() - 1]);
+            let c_args = split_generic_args(&concrete[c_open + 1..concrete.len() - 1]);
+            for (p, c) in p_args.iter().zip(c_args.iter()) {
+                unify_generic_type(p, c, bounds, subst);
+            }
+        }
+    }
+    if pattern.starts_with('[') && concrete.starts_with('[') {
+        let p_inner = pattern[1..].split([';', ']']).next().unwrap_or("");
+        let c_inner = concrete[1..].split([';', ']']).next().unwrap_or("");
+        unify_generic_type(p_inner, c_inner, bounds, subst);
     }
 }
 

@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use tower_lsp::lsp_types::{
-    CompletionItem, CompletionItemKind, Documentation, InsertTextFormat, MarkupContent, MarkupKind,
-    Position,
+    CompletionItem, CompletionItemKind, CompletionItemLabelDetails, Documentation,
+    InsertTextFormat, MarkupContent, MarkupKind, Position,
 };
 
 use crate::parser::{DeclKind, BLOOD_SCALAR_TYPES};
@@ -268,7 +268,10 @@ fn complete_dot_chain(
                 });
             }
         }
-        for (_, m) in workspace.find_methods_for_type(&type_decl.name) {
+        for (uri, m) in workspace.find_methods_for_type(&type_decl.name) {
+            if !method_visible(doc, &uri, &m) {
+                continue;
+            }
             if seen.insert(m.name.clone()) {
                 items.push(decl_to_completion(&m));
             }
@@ -277,8 +280,14 @@ fn complete_dot_chain(
 
     // 5. Instance fields & methods from inferred receiver type
     if let Some(inferred_ty) = workspace.infer_expr_type(doc, receiver, offset) {
-        if let Some((_, type_decl)) = workspace.find_type_decl(&inferred_ty) {
+        if let Some((type_uri, type_decl)) = workspace.find_type_decl(&inferred_ty) {
             for f in &type_decl.fields {
+                if f.visibility.as_deref() == Some("priv")
+                    && type_uri != doc.uri
+                    && type_decl.namespace != doc.parsed.namespace
+                {
+                    continue;
+                }
                 if seen.insert(f.name.clone()) {
                     items.push(CompletionItem {
                         label: f.name.clone(),
@@ -290,7 +299,10 @@ fn complete_dot_chain(
                     });
                 }
             }
-            for (_, m) in workspace.find_methods_for_type(&type_decl.name) {
+            for (uri, m) in workspace.find_methods_for_type(&type_decl.name) {
+                if !method_visible(doc, &uri, &m) {
+                    continue;
+                }
                 if seen.insert(m.name.clone()) {
                     items.push(decl_to_completion(&m));
                 }
@@ -299,20 +311,10 @@ fn complete_dot_chain(
 
         // Trait methods available through generic bounds, e.g.
         // `fn add<T: Addable>(left: T, ...) { left. }` -> `plus`.
-        if let Some(enclosing) = doc.parsed.enclosing_fn(offset) {
-            let generic_name = inferred_ty
-                .trim()
-                .strip_prefix("view ")
-                .unwrap_or(inferred_ty.trim())
-                .split('<')
-                .next()
-                .unwrap_or("")
-                .trim();
-            for (name, bounds) in &enclosing.generic_bounds {
-                if name != generic_name {
-                    continue;
-                }
-                for bound in bounds {
+        {
+            let bounds = generic_bounds_for(workspace, doc, offset, &inferred_ty);
+            {
+                for bound in &bounds {
                     let trait_name = bound
                         .split('<')
                         .next()
@@ -321,7 +323,10 @@ fn complete_dot_chain(
                         .next()
                         .unwrap_or(bound)
                         .trim();
-                    for (_, method) in workspace.find_methods_for_type(trait_name) {
+                    for (uri, method) in workspace.find_methods_for_type(trait_name) {
+                        if !method_visible(doc, &uri, &method) {
+                            continue;
+                        }
                         if seen.insert(method.name.clone()) {
                             items.push(decl_to_completion(&method));
                         }
@@ -370,6 +375,67 @@ fn complete_dot_chain(
             }
         }
 
+        // `.clone()` is built into the language rather than declared as a
+        // method. Concrete values can clone; a type parameter needs an
+        // explicit `std.Clone` bound.
+        let generic_bounds = generic_bounds_for(workspace, doc, offset, &inferred_ty);
+        let is_generic = doc.parsed.enclosing_fn(offset).is_some_and(|enclosing| {
+            let generic_name = inferred_ty
+                .trim()
+                .strip_prefix("view ")
+                .unwrap_or(inferred_ty.trim())
+                .split('<')
+                .next()
+                .unwrap_or("")
+                .trim();
+            enclosing
+                .generic_bounds
+                .iter()
+                .any(|(name, _)| name == generic_name)
+                || generic_name == "Self"
+        });
+        let clone_allowed = if !is_generic {
+            true
+        } else {
+            generic_bounds.iter().any(|bound| {
+                bound
+                    .split('<')
+                    .next()
+                    .unwrap_or(bound)
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(bound)
+                    .trim()
+                    == "Clone"
+            })
+        };
+        let linear_type = workspace
+            .find_type_decl(&inferred_ty)
+            .is_some_and(|(_, decl)| decl.modifiers.iter().any(|m| m == "linear"))
+            || matches!(
+                inferred_ty
+                    .split('<')
+                    .next()
+                    .unwrap_or("")
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim(),
+                "Task" | "Shared" | "Fd"
+            );
+        if clone_allowed && !linear_type && seen.insert("clone".to_string()) {
+            items.push(CompletionItem {
+                label: "clone".to_string(),
+                kind: Some(CompletionItemKind::METHOD),
+                detail: Some(format!("fn(self: {inferred_ty}) -> {inferred_ty}")),
+                documentation: Some(markdown_doc("Built-in deep clone.")),
+                insert_text: Some("clone()".to_string()),
+                insert_text_format: Some(InsertTextFormat::SNIPPET),
+                sort_text: Some("2_clone".to_string()),
+                ..Default::default()
+            });
+        }
+
         // Builtin methods for `str`, `Vec`, `Map`, `Set`, `Bytes`, `Option`, `Result`, numbers
         for m in methods_for_type(&inferred_ty) {
             if seen.insert(m.name.to_string()) {
@@ -387,7 +453,98 @@ fn complete_dot_chain(
         }
     }
 
+    sort_completion_items(&mut items);
     items
+}
+
+fn method_visible(
+    doc: &DocumentState,
+    decl_uri: &tower_lsp::lsp_types::Url,
+    decl: &crate::parser::Decl,
+) -> bool {
+    // A private method is file-local in Blood. Other private items are
+    // visible by bare name inside their namespace/package; without package
+    // boundaries in the index, namespace equality is the safe approximation.
+    if decl.visibility.as_deref() != Some("priv") {
+        return true;
+    }
+    decl_uri == &doc.uri || decl.namespace == doc.parsed.namespace && decl.kind != DeclKind::Method
+}
+
+fn generic_bounds_for(
+    workspace: &Workspace,
+    doc: &DocumentState,
+    offset: usize,
+    inferred_ty: &str,
+) -> Vec<String> {
+    let generic_name = inferred_ty
+        .trim()
+        .strip_prefix("view ")
+        .unwrap_or(inferred_ty.trim())
+        .split('<')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut out = Vec::new();
+    let mut push = |bounds: &[String]| {
+        for bound in bounds {
+            if !out.contains(bound) {
+                out.push(bound.clone());
+            }
+        }
+    };
+    if let Some(enclosing) = doc.parsed.enclosing_fn(offset) {
+        for (name, bounds) in &enclosing.generic_bounds {
+            if name == generic_name {
+                push(bounds);
+            }
+        }
+        // Bounds declared on a generic container used by a parameter, e.g.
+        // `struct Box<T: Named>` + `fn Box.label(b: Box<T>)`.
+        let mut containers: Vec<String> = Vec::new();
+        if let Some(receiver) = &enclosing.receiver_type {
+            containers.push(receiver.clone());
+        }
+        for param in &enclosing.params {
+            let base = param
+                .ty
+                .trim()
+                .strip_prefix("view ")
+                .unwrap_or(param.ty.trim())
+                .split('<')
+                .next()
+                .unwrap_or("")
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !base.is_empty() {
+                containers.push(base.to_string());
+            }
+        }
+        for container in containers {
+            if let Some((_, decl)) = workspace.find_type_decl(&container) {
+                for (name, bounds) in &decl.generic_bounds {
+                    if name == generic_name {
+                        push(bounds);
+                    }
+                }
+            }
+        }
+        // Supertrait bounds for `Self` inside a trait.
+        if generic_name == "Self" {
+            if let Some(receiver) = &enclosing.receiver_type {
+                if let Some((_, decl)) = workspace.find_type_decl(receiver) {
+                    for (name, bounds) in &decl.generic_bounds {
+                        if name == "Self" {
+                            push(bounds);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn complete_general_scope(
@@ -543,6 +700,7 @@ fn complete_general_scope(
         }
     }
 
+    sort_completion_items(&mut items);
     items
 }
 
@@ -585,15 +743,76 @@ fn decl_to_completion(d: &crate::parser::Decl) -> CompletionItem {
             (None, None)
         };
 
+    let mut annotations = Vec::new();
+    if !d.needs.is_empty() {
+        annotations.push(format!("needs {{{}}}", d.needs.join(", ")));
+    }
+    if !d.fails.is_empty() {
+        annotations.push(format!("fails {{{}}}", d.fails.join(", ")));
+    }
+    if d.modifiers.iter().any(|m| m == "linear") {
+        annotations.push("linear".to_string());
+    }
+    if d.params
+        .first()
+        .is_some_and(|p| p.modifier.as_deref() == Some("move"))
+    {
+        annotations.push("consumes receiver".to_string());
+    } else if d
+        .params
+        .first()
+        .is_some_and(|p| p.modifier.as_deref() == Some("mut"))
+    {
+        annotations.push("mut receiver".to_string());
+    }
     CompletionItem {
         label: d.name.clone(),
+        label_details: (!annotations.is_empty()).then(|| CompletionItemLabelDetails {
+            detail: None,
+            description: Some(annotations.join(" · ")),
+        }),
         kind: Some(kind),
         detail: Some(d.signature.clone()),
         documentation: d.doc.as_deref().map(markdown_doc),
         insert_text,
         insert_text_format,
+        sort_text: Some(format!("1_{}", d.name)),
         ..Default::default()
     }
+}
+
+fn sort_completion_items(items: &mut [CompletionItem]) {
+    const EVERYDAY: &[&str] = &[
+        "len",
+        "is_empty",
+        "push",
+        "pop",
+        "get",
+        "get_view",
+        "get_cloned",
+        "contains",
+        "clear",
+        "sort",
+        "name",
+        "show",
+        "eq",
+        "cmp",
+        "hash",
+    ];
+    for item in items.iter_mut() {
+        if let Some(pos) = EVERYDAY.iter().position(|name| *name == item.label) {
+            if item.kind == Some(CompletionItemKind::METHOD) {
+                item.sort_text = Some(format!("1_{pos:02}_{}", item.label));
+            }
+        }
+    }
+    items.sort_by(|a, b| {
+        a.sort_text
+            .as_deref()
+            .unwrap_or("9")
+            .cmp(b.sort_text.as_deref().unwrap_or("9"))
+            .then_with(|| a.label.cmp(&b.label))
+    });
 }
 
 fn markdown_doc(text: &str) -> Documentation {
@@ -725,6 +944,272 @@ pub fn render<T: std.Show>(value: T) {
             .map(|item| item.label)
             .collect();
         assert!(labels.contains(&"show".to_string()), "{labels:?}");
+    }
+
+    #[test]
+    fn completion_offers_builtin_clone_where_valid() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///tmp/test.blood").unwrap();
+        let src = r#"namespace demo
+
+pub struct Point { pub x: i64, pub y: i64 }
+
+pub fn demo() {
+    let p = Point { x: 1, y: 2 }
+    let a = p.
+    let n = 42u64
+    let b = n.
+}
+
+pub fn plain<T>(x: T) {
+    x.
+}
+
+pub fn cloneable<T: std.Clone>(x: T) {
+    x.
+}
+"#;
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+        let labels_at = |needle: &str| {
+            let pos = doc
+                .parsed
+                .line_index
+                .offset_to_position(&doc.text, src.find(needle).unwrap() + needle.len());
+            provide_completions(&ws, &doc, pos)
+                .into_iter()
+                .map(|item| item.label)
+                .collect::<Vec<_>>()
+        };
+
+        assert!(labels_at("p.\n").contains(&"clone".to_string()));
+        assert!(labels_at("n.\n").contains(&"clone".to_string()));
+        assert!(!labels_at("x.\n}\n\npub fn cloneable").contains(&"clone".to_string()));
+        let pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.rfind("x.").unwrap() + 2);
+        let labels: Vec<String> = provide_completions(&ws, &doc, pos)
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert!(labels.contains(&"clone".to_string()), "{labels:?}");
+    }
+
+    #[test]
+    fn completion_infers_chains_generics_and_impl_traits() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///tmp/test.blood").unwrap();
+        let src = r#"namespace demo
+
+pub struct Point { pub x: i64, pub y: i64 }
+pub fn Point.len_sq(p: Point) -> i64 { p.x * p.x + p.y * p.y }
+pub trait Named { fn name(x: Self) -> str }
+impl Named for Point { fn name(x: Point) -> str { "point" } }
+pub struct Box<T: Named> { pub value: T }
+pub fn identity<T>(move x: T) -> T { x }
+pub fn make_point() -> Point { Point { x: 1, y: 2 } }
+
+pub fn demo(pts: Vec<Point>, boxed: Box<Point>) {
+    let a = make_point().
+    let b = identity(move make_point()).
+    let c = pts[0].
+    let d = boxed.value.
+    let e = boxed.
+}
+"#;
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+        for needle in [
+            "make_point().\n",
+            "identity(move make_point()).\n",
+            "pts[0].\n",
+            "boxed.value.\n",
+        ] {
+            let pos = doc
+                .parsed
+                .line_index
+                .offset_to_position(&doc.text, src.find(needle).unwrap() + needle.len() - 1);
+            let labels: Vec<String> = provide_completions(&ws, &doc, pos)
+                .into_iter()
+                .map(|item| item.label)
+                .collect();
+            assert!(
+                labels.contains(&"len_sq".to_string()),
+                "{needle}: {labels:?}"
+            );
+            assert!(labels.contains(&"name".to_string()), "{needle}: {labels:?}");
+            assert!(
+                labels.contains(&"clone".to_string()),
+                "{needle}: {labels:?}"
+            );
+        }
+        let pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.rfind("boxed.").unwrap() + 6);
+        let labels: Vec<String> = provide_completions(&ws, &doc, pos)
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert!(labels.contains(&"value".to_string()), "{labels:?}");
+    }
+
+    #[test]
+    fn completion_infers_pattern_and_closure_bindings() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///tmp/test.blood").unwrap();
+        let src = r#"namespace demo
+
+pub struct Point { pub x: i64, pub y: i64 }
+pub fn Point.len_sq(p: Point) -> i64 { p.x * p.x + p.y * p.y }
+
+pub fn demo(pts: Vec<Point>, maybe: Option<Point>) {
+    for p in pts {
+        p.
+    }
+    match maybe {
+        .Some(p) => p.,
+        .None => 0,
+    }
+    pts.filter { p: Point => p. }
+}
+"#;
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+        let mut search_from = src.find("pub fn demo").unwrap();
+        for _ in 0..3 {
+            let offset = src[search_from..].find("p.").unwrap() + search_from + 2;
+            search_from = offset;
+            let pos = doc.parsed.line_index.offset_to_position(&doc.text, offset);
+            let labels: Vec<String> = provide_completions(&ws, &doc, pos)
+                .into_iter()
+                .map(|item| item.label)
+                .collect();
+            assert!(
+                labels.contains(&"len_sq".to_string()),
+                "offset {offset}: {labels:?}; locals: {:?}",
+                doc.parsed.locals
+            );
+            assert!(labels.contains(&"x".to_string()), "{labels:?}");
+        }
+    }
+
+    #[test]
+    fn completion_uses_impl_struct_and_trait_bounds() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///tmp/test.blood").unwrap();
+        let src = r#"namespace demo
+
+pub trait Named { fn name(x: Self) -> str }
+pub trait Loud: Named { fn shout(x: Self) -> str { x. } }
+pub struct Box<T: Named> { pub value: T }
+pub fn Box.label<T>(b: Box<T>) -> str { b.value. }
+impl<T: Named> Box<T> {
+    fn label2(b: Box<T>) -> str { b.value. }
+}
+"#;
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+        let mut search_from = src.find("pub trait Loud").unwrap();
+        for needle in ["x.", "b.value.", "b.value."] {
+            let offset = src[search_from..].find(needle).unwrap() + search_from + needle.len();
+            search_from = offset;
+            let pos = doc.parsed.line_index.offset_to_position(&doc.text, offset);
+            let labels: Vec<String> = provide_completions(&ws, &doc, pos)
+                .into_iter()
+                .map(|item| item.label)
+                .collect();
+            assert!(
+                labels.contains(&"name".to_string()),
+                "offset {offset}: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_filters_private_and_linear_and_annotates_effects() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///tmp/test.blood").unwrap();
+        let other_uri = Url::parse("file:///tmp/other.blood").unwrap();
+        ws.open_doc(
+            other_uri,
+            "namespace other\npub struct Secret { priv token: str, pub name: str }\npriv fn Secret.hidden(s: Secret) -> str { s.token }\npub fn Secret.reveal(s: Secret) -> str needs { std.sys.Stdio } fails { std.sys.IoError } { s.name }\nlinear pub struct Handle { pub id: u64 }\n"
+                .to_string(),
+            1,
+        );
+        let src = "namespace demo\npub fn demo(secret: Secret, handle: Handle) {\n    secret.\n    handle.\n}\n";
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+        let pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.find("secret.").unwrap() + 7);
+        let items = provide_completions(&ws, &doc, pos);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert!(labels.contains(&"name"), "{labels:?}");
+        assert!(!labels.contains(&"token"), "{labels:?}");
+        assert!(!labels.contains(&"hidden"), "{labels:?}");
+        let reveal = items.iter().find(|item| item.label == "reveal").unwrap();
+        assert!(
+            reveal
+                .label_details
+                .as_ref()
+                .and_then(|details| details.description.as_deref())
+                .is_some_and(|text| text.contains("needs") && text.contains("fails")),
+            "{reveal:?}"
+        );
+
+        let pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.find("handle.").unwrap() + 7);
+        let labels: Vec<String> = provide_completions(&ws, &doc, pos)
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert!(labels.contains(&"id".to_string()), "{labels:?}");
+        assert!(!labels.contains(&"clone".to_string()), "{labels:?}");
+    }
+
+    #[test]
+    fn completion_ranks_fields_and_everyday_methods_first() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///tmp/test.blood").unwrap();
+        let src = "namespace demo\npub struct Point { pub x: i64 }\npub fn Point.len_sq(p: Point) -> i64 { p.x }\npub fn demo(p: Point, xs: Vec<Point>) {\n    p.\n    xs.\n}\n";
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+        let pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.find("p.\n").unwrap() + 2);
+        let labels: Vec<String> = provide_completions(&ws, &doc, pos)
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert_eq!(labels.first().map(String::as_str), Some("x"), "{labels:?}");
+        assert!(
+            labels.iter().position(|label| label == "len_sq")
+                < labels.iter().position(|label| label == "clone"),
+            "{labels:?}"
+        );
+
+        let pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.find("xs.").unwrap() + 3);
+        let labels: Vec<String> = provide_completions(&ws, &doc, pos)
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert_eq!(
+            labels.first().map(String::as_str),
+            Some("len"),
+            "{labels:?}"
+        );
+        if let Some(zeroed) = labels.iter().position(|label| label == "zeroed_u8") {
+            assert!(zeroed > labels.iter().position(|label| label == "len").unwrap());
+        }
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub struct BloodLanguageServer {
     watched_files_dynamic: RwLock<bool>,
     diagnostics_generation: Arc<AtomicU64>,
     published_repo_diagnostics: Arc<RwLock<HashMap<Url, Vec<Diagnostic>>>>,
+    completion_cross_check_cache: RwLock<HashMap<String, Option<String>>>,
 }
 
 impl BloodLanguageServer {
@@ -68,6 +69,7 @@ impl BloodLanguageServer {
             watched_files_dynamic: RwLock::new(false),
             diagnostics_generation: Arc::new(AtomicU64::new(0)),
             published_repo_diagnostics: Arc::new(RwLock::new(HashMap::new())),
+            completion_cross_check_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -747,7 +749,87 @@ impl LanguageServer for BloodLanguageServer {
         let Some(doc) = self.workspace.get(uri) else {
             return Ok(None);
         };
-        let items = completion::provide_completions(&self.workspace, &doc, pos);
+        let mut items = completion::provide_completions(&self.workspace, &doc, pos);
+
+        // Native hover is too sparse to filter candidates, but when it does
+        // confirm a partially typed member it is compiler-exact evidence.
+        // Use it only as a bounded boost/enrichment signal, with a cache
+        // keyed by document version and token position.
+        let offset = doc.parsed.line_index.position_to_offset(&doc.text, pos);
+        let prefix = &doc.text[..offset.min(doc.text.len())];
+        let partial_start = prefix
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let partial = &prefix[partial_start..];
+        if !partial.is_empty()
+            && partial_start > 0
+            && prefix[..partial_start].trim_end().ends_with('.')
+        {
+            let cache_key = format!(
+                "{}:{}:{}:{}:{}",
+                doc.uri,
+                doc.version.unwrap_or(0),
+                pos.line,
+                pos.character,
+                partial
+            );
+            let cached = self
+                .completion_cross_check_cache
+                .read()
+                .await
+                .get(&cache_key)
+                .cloned();
+            let hover_text = match cached {
+                Some(value) => value,
+                None => {
+                    let value = if let Some(up) = self.upstream().await {
+                        up.request(
+                            "textDocument/hover",
+                            json!({
+                                "textDocument": { "uri": uri },
+                                "position": pos,
+                            }),
+                            Duration::from_millis(50),
+                        )
+                        .await
+                        .and_then(|resp| {
+                            resp.pointer("/result/contents/value")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        })
+                    } else {
+                        None
+                    };
+                    self.completion_cross_check_cache
+                        .write()
+                        .await
+                        .insert(cache_key, value.clone());
+                    value
+                }
+            };
+            if let Some(hover_text) = hover_text {
+                for item in &mut items {
+                    if item.label.starts_with(partial)
+                        && (hover_text.contains(&format!(".{}", item.label))
+                            || hover_text.contains(&format!("fn {}", item.label))
+                            || hover_text.contains(&format!(" {}(", item.label)))
+                    {
+                        item.sort_text = Some(format!("0_00_{}", item.label));
+                        if item.detail.is_none() {
+                            item.detail = Some(hover_text.clone());
+                        }
+                    }
+                }
+                items.sort_by(|a, b| {
+                    a.sort_text
+                        .as_deref()
+                        .unwrap_or("9")
+                        .cmp(b.sort_text.as_deref().unwrap_or("9"))
+                        .then_with(|| a.label.cmp(&b.label))
+                });
+            }
+        }
         Ok(Some(CompletionResponse::Array(items)))
     }
 
