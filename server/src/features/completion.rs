@@ -297,6 +297,60 @@ fn complete_dot_chain(
             }
         }
 
+        // Trait methods available through generic bounds, e.g.
+        // `fn add<T: Addable>(left: T, ...) { left. }` -> `plus`.
+        if let Some(enclosing) = doc.parsed.enclosing_fn(offset) {
+            let generic_name = inferred_ty
+                .trim()
+                .strip_prefix("view ")
+                .unwrap_or(inferred_ty.trim())
+                .split('<')
+                .next()
+                .unwrap_or("")
+                .trim();
+            for (name, bounds) in &enclosing.generic_bounds {
+                if name != generic_name {
+                    continue;
+                }
+                for bound in bounds {
+                    let trait_name = bound
+                        .split('<')
+                        .next()
+                        .unwrap_or(bound)
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(bound)
+                        .trim();
+                    for (_, method) in workspace.find_methods_for_type(trait_name) {
+                        if seen.insert(method.name.clone()) {
+                            items.push(decl_to_completion(&method));
+                        }
+                    }
+                    for entry in current_std_index().methods_for_type(bound) {
+                        if seen.insert(entry.label.clone()) {
+                            items.push(CompletionItem {
+                                label: entry.label.clone(),
+                                kind: Some(CompletionItemKind::METHOD),
+                                detail: Some(entry.detail.clone()),
+                                documentation: Some(markdown_doc(&entry.doc)),
+                                insert_text: entry.insert_text.clone(),
+                                insert_text_format: entry
+                                    .insert_text
+                                    .as_ref()
+                                    .map(|_| InsertTextFormat::SNIPPET),
+                                sort_text: Some(format!(
+                                    "{}_{}",
+                                    entry.completion_rank() + 1,
+                                    entry.label
+                                )),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         // Generated std methods for the inferred type.
         for entry in current_std_index().methods_for_type(&inferred_ty) {
             if seen.insert(entry.label.clone()) {
@@ -631,6 +685,46 @@ pub fn demo() {
         let instance_items = provide_completions(&ws, &doc, instance_pos);
         let len_item = instance_items.iter().find(|i| i.label == "len_sq").unwrap();
         assert_eq!(len_item.insert_text.as_deref(), Some("len_sq()"));
+    }
+
+    #[test]
+    fn completion_for_generic_parameter_uses_trait_bounds() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///tmp/test.blood").unwrap();
+        let src = r#"namespace demo
+
+pub trait Addable { fn plus(x: Self, y: Self) -> Self }
+impl Addable for u64 { fn plus(x: u64, y: u64) -> u64 { x + y } }
+
+pub fn add<T: Addable>(left: T, right: T) -> T {
+    left.
+}
+
+pub fn render<T: std.Show>(value: T) {
+    value.
+}
+"#;
+        ws.open_doc(uri.clone(), src.to_string(), 1);
+        let doc = ws.get(&uri).unwrap();
+        let pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.find("left.").unwrap() + 5);
+        let labels: Vec<String> = provide_completions(&ws, &doc, pos)
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert!(labels.contains(&"plus".to_string()), "{labels:?}");
+
+        let pos = doc
+            .parsed
+            .line_index
+            .offset_to_position(&doc.text, src.find("value.").unwrap() + 6);
+        let labels: Vec<String> = provide_completions(&ws, &doc, pos)
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert!(labels.contains(&"show".to_string()), "{labels:?}");
     }
 
     #[test]

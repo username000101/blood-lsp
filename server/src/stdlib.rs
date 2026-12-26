@@ -403,6 +403,15 @@ pub const STD_MEMBERS: &[StdEntry] = &[
     StdEntry { path: "std.Malformed", label: "Malformed", detail: "struct Malformed { at: u64 }", doc: "Standard parse/UTF-8 error.", kind: CompletionItemKind::STRUCT, insert_text: None },
     StdEntry { path: "std.Overflow", label: "Overflow", detail: "Numeric overflow error", doc: "Standard numeric overflow error.", kind: CompletionItemKind::STRUCT, insert_text: None },
     StdEntry { path: "std.Json", label: "Json", detail: "trait std.Json (derivable via `@derive(std.Json)`)", doc: "JSON serialization/deserialization trait.", kind: CompletionItemKind::INTERFACE, insert_text: None },
+    StdEntry { path: "std.Show", label: "Show", detail: "trait std.Show", doc: "Human-readable formatting trait.", kind: CompletionItemKind::INTERFACE, insert_text: None },
+    StdEntry { path: "std.Show.show", label: "show", detail: "fn(x: Self, mut s: str)", doc: "Append the human-readable form to `s`.", kind: CompletionItemKind::METHOD, insert_text: Some("show(mut ${1:s})") },
+    StdEntry { path: "std.Eq", label: "Eq", detail: "trait std.Eq", doc: "Equality trait backing `==` and `!=`.", kind: CompletionItemKind::INTERFACE, insert_text: None },
+    StdEntry { path: "std.Eq.eq", label: "eq", detail: "fn(a: Self, b: Self) -> bool", doc: "Return whether two values are equal.", kind: CompletionItemKind::METHOD, insert_text: Some("eq(${1:other})") },
+    StdEntry { path: "std.Ord", label: "Ord", detail: "trait std.Ord", doc: "Ordering trait backing `<`, `<=`, `>` and `>=`.", kind: CompletionItemKind::INTERFACE, insert_text: None },
+    StdEntry { path: "std.Ord.cmp", label: "cmp", detail: "fn(a: Self, b: Self) -> Ordering", doc: "Compare two values.", kind: CompletionItemKind::METHOD, insert_text: Some("cmp(${1:other})") },
+    StdEntry { path: "std.Ord.unordered", label: "unordered", detail: "fn(v: Self) -> bool", doc: "Return whether the value is unordered, such as NaN.", kind: CompletionItemKind::METHOD, insert_text: Some("unordered()") },
+    StdEntry { path: "std.Hash", label: "Hash", detail: "trait std.Hash", doc: "Hashing trait for map and set keys.", kind: CompletionItemKind::INTERFACE, insert_text: None },
+    StdEntry { path: "std.Hash.hash", label: "hash", detail: "fn(v: Self) -> u64", doc: "Return the value hash.", kind: CompletionItemKind::METHOD, insert_text: Some("hash()") },
     StdEntry { path: "std.bytes", label: "bytes", detail: "module std.bytes", doc: "Byte buffers (`Bytes`), UTF-8 validation, and raw byte helpers.", kind: CompletionItemKind::MODULE, insert_text: None },
     StdEntry { path: "std.text", label: "text", detail: "module std.text", doc: "String utilities: `join`, `show`, `push_u64`, `push_i64`, `from_utf8`, `decode_char`.", kind: CompletionItemKind::MODULE, insert_text: None },
     StdEntry { path: "std.json", label: "json", detail: "module std.json", doc: "JSON `encode`, `decode`, `Cursor`, `format_pretty`.", kind: CompletionItemKind::MODULE, insert_text: None },
@@ -1282,6 +1291,8 @@ fn fallback_std_index() -> StdIndex {
             insert_text: entry.insert_text.map(ToString::to_string),
             decl_kind: if SERVICE_ENTRIES.iter().any(|s| s.path == entry.path) {
                 "service".to_string()
+            } else if entry.kind == CompletionItemKind::INTERFACE {
+                "trait".to_string()
             } else if entry.detail.starts_with("fn") {
                 "fn".to_string()
             } else {

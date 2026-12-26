@@ -112,6 +112,7 @@ pub struct Decl {
     pub visibility: Option<String>,
     pub signature: String,
     pub params: Vec<ParamDecl>,
+    pub generic_bounds: Vec<(String, Vec<String>)>,
     pub return_type: Option<String>,
     pub needs: Vec<String>,
     pub fails: Vec<String>,
@@ -1309,6 +1310,64 @@ fn collect_preceding_doc(tokens: &[Token], first_token_idx: usize) -> Option<Str
     }
 }
 
+fn parse_generic_bounds(
+    src: &str,
+    tokens: &[Token],
+    code_indices: &[usize],
+    open_ci: usize,
+    after_ci: usize,
+) -> Vec<(String, Vec<String>)> {
+    if after_ci <= open_ci + 1 || after_ci > code_indices.len() {
+        return Vec::new();
+    }
+    let start = tokens[code_indices[open_ci]].end;
+    let end = tokens[code_indices[after_ci - 1]].start;
+    if end <= start {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in split_top_level_commas(&src[start..end]) {
+        let part = part.trim().trim_start_matches('?').trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (name, bounds) = match part.split_once(':') {
+            Some((name, bounds)) => (
+                name.trim().to_string(),
+                bounds
+                    .split('+')
+                    .map(|bound| bound.trim().to_string())
+                    .filter(|bound| !bound.is_empty())
+                    .collect(),
+            ),
+            None => (part.to_string(), Vec::new()),
+        };
+        if !name.is_empty() {
+            out.push((name, bounds));
+        }
+    }
+    out
+}
+
+fn split_top_level_commas(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, ch) in text.char_indices() {
+        match ch {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_fn_decl(
     src: &str,
@@ -1330,6 +1389,7 @@ fn parse_fn_decl(
     // Handle `fn name(...)`, `fn Type.method(...)`, qualified receivers such
     // as `fn std.Point.norm(...)`, and generic receivers (`fn Vec<T>.push(...)`).
     let mut receiver_type = current_block_ty;
+    let mut generic_bounds = Vec::new();
     let mut segments = Vec::new();
     loop {
         if j >= code_indices.len() {
@@ -1349,7 +1409,9 @@ fn parse_fn_decl(
         // they belong to the receiver or the function is settled by whether a
         // dot follows them.
         if j < code_indices.len() && tokens[code_indices[j]].text == "<" {
+            let open_ci = j;
             j = skip_balanced(tokens, code_indices, j, "<", ">");
+            generic_bounds = parse_generic_bounds(src, tokens, code_indices, open_ci, j);
         }
 
         if j + 1 < code_indices.len()
@@ -1362,6 +1424,8 @@ fn parse_fn_decl(
                     | TokenKind::Keyword
             )
         {
+            // Generics before a dot belong to the receiver type, not this fn.
+            generic_bounds.clear();
             j += 1;
             continue;
         }
@@ -1526,6 +1590,7 @@ fn parse_fn_decl(
         visibility,
         signature,
         params,
+        generic_bounds,
         return_type,
         needs,
         fails,
@@ -1679,6 +1744,7 @@ fn parse_struct_decl(
             visibility,
             signature,
             params: Vec::new(),
+            generic_bounds: Vec::new(),
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
@@ -1896,6 +1962,7 @@ fn parse_enum_decl(
             visibility,
             signature,
             params: Vec::new(),
+            generic_bounds: Vec::new(),
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
@@ -2036,6 +2103,7 @@ fn parse_simple_named_block_decl(
             visibility,
             signature: collapse_ws(src[start_byte..sig_end].trim()),
             params: Vec::new(),
+            generic_bounds: Vec::new(),
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
@@ -2106,6 +2174,7 @@ fn parse_impl_header(
             visibility: None,
             signature: collapse_ws(src[start_byte..sig_end].trim()),
             params: Vec::new(),
+            generic_bounds: Vec::new(),
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
@@ -2161,6 +2230,7 @@ fn parse_line_decl(
             visibility,
             signature: collapse_ws(src[start_byte..end_byte].trim()),
             params: Vec::new(),
+            generic_bounds: Vec::new(),
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
@@ -2220,6 +2290,7 @@ fn parse_test_decl(
             visibility: None,
             signature,
             params: Vec::new(),
+            generic_bounds: Vec::new(),
             return_type: None,
             needs: Vec::new(),
             fails: Vec::new(),
