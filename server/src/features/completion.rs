@@ -108,7 +108,8 @@ fn complete_services(workspace: &Workspace) -> Vec<CompletionItem> {
             if matches!(
                 d.kind,
                 DeclKind::Service | DeclKind::Layer | DeclKind::Bundle
-            ) {
+            ) && d.visibility.as_deref() != Some("priv")
+            {
                 let label = match &d.namespace {
                     Some(ns) => format!("{ns}.{}", d.name),
                     None => d.name.clone(),
@@ -143,7 +144,9 @@ fn complete_errors(workspace: &Workspace) -> Vec<CompletionItem> {
 
     for entry in workspace.docs.iter() {
         for d in &entry.value().parsed.decls {
-            if matches!(d.kind, DeclKind::Struct | DeclKind::Enum) {
+            if matches!(d.kind, DeclKind::Struct | DeclKind::Enum)
+                && d.visibility.as_deref() != Some("priv")
+            {
                 items.push(CompletionItem {
                     label: d.name.clone(),
                     kind: Some(if d.kind == DeclKind::Enum {
@@ -234,13 +237,35 @@ fn complete_dot_chain(
         }
     }
 
-    // 3. Workspace namespace members (`hello.` -> functions/structs/enums in namespace `hello`)
+    // 3. Workspace and dependency namespace members. A child namespace is
+    // offered as one module segment (`http.` -> `tls`, then `http.tls.` ->
+    // its declarations), while exact namespace members are offered directly.
     for entry in workspace.docs.iter() {
         let parsed = &entry.value().parsed;
-        if parsed.namespace.as_deref() == Some(receiver) {
+        let Some(namespace) = parsed.namespace.as_deref() else {
+            continue;
+        };
+        if let Some(child) = namespace
+            .strip_prefix(receiver)
+            .and_then(|rest| rest.strip_prefix('.'))
+        {
+            let segment = child.split('.').next().unwrap_or(child);
+            if seen.insert(segment.to_string()) {
+                items.push(CompletionItem {
+                    label: segment.to_string(),
+                    kind: Some(CompletionItemKind::MODULE),
+                    detail: Some(format!("namespace {receiver}.{segment}")),
+                    sort_text: Some(format!("1_{segment}")),
+                    ..Default::default()
+                });
+            }
+        }
+        if namespace == receiver {
             for d in &parsed.decls {
                 if d.kind != DeclKind::Test
                     && d.kind != DeclKind::Impl
+                    && d.kind != DeclKind::Method
+                    && d.visibility.as_deref() != Some("priv")
                     && seen.insert(d.name.clone())
                 {
                     items.push(decl_to_completion(d));

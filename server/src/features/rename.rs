@@ -18,7 +18,8 @@ pub fn prepare_rename(
     doc.parsed.ident_token_at(offset)?;
     let (word, start, end) = word_at_offset(&doc.text, offset)?;
 
-    if is_keyword(&word)
+    if doc.is_dependency()
+        || is_keyword(&word)
         || is_scalar_type(&word)
         || matches!(word.as_str(), "std" | "true" | "false" | "self")
         || resolve_symbol(workspace, doc, pos).is_none()
@@ -55,7 +56,36 @@ pub fn provide_rename(
         return None;
     }
 
-    let refs = provide_references(workspace, doc, pos, true);
+    if doc.is_dependency() {
+        return None;
+    }
+    // References may legitimately point into a dependency for navigation,
+    // but a rename edit must never write into Blood's read-only package
+    // cache. If the declaration itself is in a dependency, refuse entirely
+    // rather than renaming only the call sites.
+    let target = resolve_symbol(workspace, doc, pos)?;
+    let declaration_uri = match &target {
+        crate::features::navigation::SymbolTarget::Decl { uri, .. }
+        | crate::features::navigation::SymbolTarget::Field { uri, .. }
+        | crate::features::navigation::SymbolTarget::Variant { uri, .. } => Some(uri),
+        crate::features::navigation::SymbolTarget::Local { .. }
+        | crate::features::navigation::SymbolTarget::Param { .. } => None,
+    };
+    if declaration_uri.is_some_and(|uri| {
+        workspace
+            .get(uri)
+            .is_some_and(|target_doc| target_doc.is_dependency())
+    }) {
+        return None;
+    }
+    let refs: Vec<_> = provide_references(workspace, doc, pos, true)
+        .into_iter()
+        .filter(|loc| {
+            !workspace
+                .get(&loc.uri)
+                .is_some_and(|ref_doc| ref_doc.is_dependency())
+        })
+        .collect();
     if refs.is_empty() {
         return None;
     }

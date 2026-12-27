@@ -722,3 +722,129 @@ fn repo_diagnostics_publish_for_closed_files() {
     }
     lsp.shutdown();
 }
+
+#[test]
+fn locked_dependencies_complete_but_do_not_rename() {
+    let dir = tempdir().unwrap();
+    let app = dir.path().join("app");
+    let cache = dir.path().join("cache");
+    let hash = "b".repeat(64);
+    let dep = cache.join(&hash);
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(&dep).unwrap();
+    std::fs::write(
+        app.join("package.blood"),
+        "Package { name: \"app\" deps: [Dep { name: \"csv\", source: .Blood }] }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("package.lock"),
+        format!(
+            "Lock {{ deps: [LockedDep {{ name: \"csv\" hash: \"blake3:{hash}\" path: \"pkg/csv\" }}] }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dep.join("package.blood"), "Package { name: \"csv\" }\n").unwrap();
+    std::fs::write(
+        dep.join("csv.blood"),
+        "namespace csv\n\npub struct Options { pub strict: bool }\npub fn Options.rfc4180() -> Options { Options { strict: true } }\npub fn count_rows(data: [u8], opts: Options) -> u64 { data.len() }\npriv fn hidden() -> u64 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep.join("csv_tests.blood"),
+        "namespace csv\n\npub fn test_only() -> u64 { 2 }\n",
+    )
+    .unwrap();
+
+    let src = "namespace app\n\npub fn main() -> u64 {\n    csv.count_rows([], csv.Options.rfc4180())\n}\n";
+    let file_path = app.join("main.blood");
+    std::fs::write(&file_path, src).unwrap();
+    let root_uri = Url::from_file_path(&app).unwrap().to_string();
+    let file_uri = Url::from_file_path(&file_path).unwrap().to_string();
+    let cache_text = cache.to_string_lossy().into_owned();
+    let mut lsp = LspHarness::spawn_env(
+        &["--no-upstream"],
+        &app,
+        &[("BLOOD_PKG_CACHE", &cache_text)],
+    );
+    let _init = lsp.request(
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": root_uri,
+            "capabilities": {}
+        }),
+    );
+    lsp.notify("initialized", json!({}));
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": file_uri,
+                "languageId": "blood",
+                "version": 1,
+                "text": src
+            }
+        }),
+    );
+
+    let completion = lsp.request(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": file_uri },
+            "position": { "line": 3, "character": 8 }
+        }),
+    );
+    let labels: Vec<&str> = completion["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(
+        labels.contains(&"count_rows"),
+        "dependency completion: {labels:?}"
+    );
+    assert!(
+        labels.contains(&"Options"),
+        "dependency completion: {labels:?}"
+    );
+    assert!(
+        !labels.contains(&"hidden"),
+        "private dependency item leaked: {labels:?}"
+    );
+    assert!(
+        !labels.contains(&"test_only"),
+        "dependency test item leaked: {labels:?}"
+    );
+
+    let definition = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": file_uri },
+            "position": { "line": 3, "character": 8 }
+        }),
+    );
+    assert!(
+        definition["result"]["uri"]
+            .as_str()
+            .unwrap()
+            .contains(&hash),
+        "definition should land in package cache: {definition}"
+    );
+
+    let rename = lsp.request(
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": file_uri },
+            "position": { "line": 3, "character": 8 },
+            "newName": "count_records"
+        }),
+    );
+    assert!(
+        rename["result"].is_null(),
+        "dependency rename must be refused: {rename}"
+    );
+
+    lsp.shutdown();
+}

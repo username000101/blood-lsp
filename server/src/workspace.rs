@@ -9,13 +9,26 @@ use walkdir::WalkDir;
 use crate::parser::{parse_document, Decl, DeclKind, ParsedDoc};
 use crate::text::LineIndex;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentOrigin {
+    Workspace,
+    Dependency,
+}
+
 #[derive(Debug, Clone)]
 pub struct DocumentState {
     pub uri: Url,
     pub text: String,
     pub version: Option<i32>,
     pub is_open: bool,
+    pub origin: DocumentOrigin,
     pub parsed: Arc<ParsedDoc>,
+}
+
+impl DocumentState {
+    pub fn is_dependency(&self) -> bool {
+        self.origin == DocumentOrigin::Dependency
+    }
 }
 
 /// Canonicalise a filesystem path for use as a document identity.
@@ -92,6 +105,7 @@ pub fn canonical_uri(uri: &Url) -> Url {
 pub struct Workspace {
     pub docs: DashMap<Url, DocumentState>,
     root_path: std::sync::RwLock<Option<PathBuf>>,
+    dependency_roots: std::sync::RwLock<Vec<PathBuf>>,
 }
 
 impl Workspace {
@@ -111,8 +125,48 @@ impl Workspace {
 
     /// Scan all `.blood` files under `root` (excluding `.blood/`, `.git/`, `target/`, `node_modules/`).
     pub fn index_root(&self, root: &Path) {
+        self.index_root_with_origin(root, DocumentOrigin::Workspace);
+    }
+
+    /// Replace the read-only dependency index with `roots`.
+    ///
+    /// Dependency documents participate in completion, hover, signature
+    /// help, type inference, and go-to-definition. They are marked so rename
+    /// and reference edits never write into Blood's package cache.
+    pub fn index_dependency_roots(&self, roots: &[PathBuf]) {
+        let roots: Vec<PathBuf> = roots.iter().map(|root| canonical_path(root)).collect();
+        {
+            let mut guard = self
+                .dependency_roots
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = roots.clone();
+        }
+        let stale: Vec<Url> = self
+            .docs
+            .iter()
+            .filter(|entry| entry.value().is_dependency() && !entry.value().is_open)
+            .filter(|entry| {
+                entry.key().to_file_path().is_ok_and(|path| {
+                    let path = canonical_path(&path);
+                    !roots.iter().any(|root| path.starts_with(root))
+                })
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        for uri in stale {
+            self.docs.remove(&uri);
+        }
+        for root in &roots {
+            self.index_root_with_origin(root, DocumentOrigin::Dependency);
+        }
+    }
+
+    fn index_root_with_origin(&self, root: &Path, origin: DocumentOrigin) {
         let root = canonical_path(root);
-        self.set_root(root.clone());
+        if origin == DocumentOrigin::Workspace {
+            self.set_root(root.clone());
+        }
         let walker = WalkDir::new(&root)
             .follow_links(false)
             .max_depth(12)
@@ -136,11 +190,25 @@ impl Workspace {
             if path.extension().and_then(|e| e.to_str()) != Some("blood") {
                 continue;
             }
+            if origin == DocumentOrigin::Dependency && is_test_file(path) {
+                continue;
+            }
+            if entry
+                .metadata()
+                .is_ok_and(|metadata| metadata.len() > 4 * 1024 * 1024)
+            {
+                continue;
+            }
             let Ok(uri) = Url::from_file_path(canonical_path(path)) else {
                 continue;
             };
-            // Don't overwrite already-open editor buffers
-            if self.docs.get(&uri).is_some_and(|d| d.is_open) {
+            // Don't overwrite already-open editor buffers. Workspace code
+            // also wins over the same file reached as a dependency.
+            if self.docs.get(&uri).is_some_and(|d| {
+                d.is_open
+                    || (origin == DocumentOrigin::Dependency
+                        && d.origin == DocumentOrigin::Workspace)
+            }) {
                 continue;
             }
             if let Ok(text) = std::fs::read_to_string(path) {
@@ -152,6 +220,7 @@ impl Workspace {
                         text,
                         version: None,
                         is_open: false,
+                        origin,
                         parsed,
                     },
                 );
@@ -161,6 +230,11 @@ impl Workspace {
 
     pub fn open_doc(&self, uri: Url, text: String, version: i32) {
         let uri = canonical_uri(&uri);
+        let origin = self
+            .docs
+            .get(&uri)
+            .map(|doc| doc.origin)
+            .unwrap_or(DocumentOrigin::Workspace);
         let parsed = Arc::new(parse_document(&text));
         self.docs.insert(
             uri.clone(),
@@ -169,6 +243,7 @@ impl Workspace {
                 text,
                 version: Some(version),
                 is_open: true,
+                origin,
                 parsed,
             },
         );
@@ -200,14 +275,14 @@ impl Workspace {
     ) -> Option<String> {
         let canonical = canonical_uri(uri);
         let uri = &canonical;
-        let mut text = match self.docs.get(uri) {
+        let (mut text, origin) = match self.docs.get(uri) {
             Some(existing) => {
                 if existing.is_open && existing.version.is_some_and(|current| version <= current) {
                     return None;
                 }
-                existing.text.clone()
+                (existing.text.clone(), existing.origin)
             }
-            None => String::new(),
+            None => (String::new(), DocumentOrigin::Workspace),
         };
 
         for change in changes {
@@ -233,6 +308,7 @@ impl Workspace {
                 text: text.clone(),
                 version: Some(version),
                 is_open: true,
+                origin,
                 parsed,
             },
         );
@@ -268,6 +344,11 @@ impl Workspace {
         if path.extension().and_then(|e| e.to_str()) != Some("blood") {
             return;
         }
+        let origin = self
+            .docs
+            .get(uri)
+            .map(|doc| doc.origin)
+            .unwrap_or(DocumentOrigin::Workspace);
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 let parsed = Arc::new(parse_document(&text));
@@ -278,6 +359,7 @@ impl Workspace {
                         text,
                         version: None,
                         is_open: false,
+                        origin,
                         parsed,
                     },
                 );
@@ -293,7 +375,7 @@ impl Workspace {
         let uris: Vec<Url> = self
             .docs
             .iter()
-            .filter(|entry| !entry.value().is_open)
+            .filter(|entry| !entry.value().is_open && !entry.value().is_dependency())
             .filter(|entry| {
                 entry
                     .key()
@@ -312,6 +394,11 @@ impl Workspace {
         let uri = &canonical;
         if let Ok(path) = uri.to_file_path() {
             if let Ok(disk_text) = std::fs::read_to_string(&path) {
+                let origin = self
+                    .docs
+                    .get(uri)
+                    .map(|doc| doc.origin)
+                    .unwrap_or(DocumentOrigin::Workspace);
                 let parsed = Arc::new(parse_document(&disk_text));
                 self.docs.insert(
                     uri.clone(),
@@ -320,6 +407,7 @@ impl Workspace {
                         text: disk_text,
                         version: None,
                         is_open: false,
+                        origin,
                         parsed,
                     },
                 );
@@ -705,6 +793,13 @@ impl Workspace {
         }
         subst
     }
+}
+
+fn is_test_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name == "tests.blood" || name.ends_with("_tests.blood") || name.ends_with("_spec.blood")
 }
 
 fn matching_outer_parens(expr: &str) -> bool {

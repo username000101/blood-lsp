@@ -140,6 +140,7 @@ vim.lsp.enable("blood_lsp")
 
 - **Dot-qualified paths, no imports**: Navigates and completes `namespace` paths and `std.sys.Fs.*`, `std.bytes.Bytes.*`, `std.text.*`, `std.json.*`, `std.num.*`, `std.path.*`, `std.tasks.*`, and prelude types (`Vec`, `Map`, `Set`, `Option`, `Result`).
 - **Mutable `let` & explicit call-site `mut`/`move`**: Offers quick fixes for accidental `let mut` and displays `mut`/`move` parameter inlay hints at call sites.
+- **Dependencies**: Locked packages are indexed read-only from Blood's package cache via `package.lock`; local path dependencies and workspace members outside the opened folder are indexed too. Dependency symbols participate in completion, hover, signature help, and go-to-definition, but rename never edits the package cache.
 - **Effects & failures**: Context-aware completions inside `needs { ... }`, `provide { ... }`, and `fails { ... }` clauses.
 - **Method syntax**: Understands both `pub fn Type.method(...)` declarations and `impl` blocks.
 - **Built-in `.clone()` & `.len()`**: Catches common mistakes like `.len` without `()` or `@derive(Clone)` with one-click quick fixes.

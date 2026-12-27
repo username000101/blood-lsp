@@ -11,6 +11,7 @@ use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 use tracing::{debug, info};
 
+use crate::dependencies::discover_dependency_roots;
 use crate::diagnostics::run_repo_check;
 use crate::features::inlay_hints::InlayHintSettings;
 use crate::features::{
@@ -264,6 +265,8 @@ impl LanguageServer for BloodLanguageServer {
         for root in &indexed_roots {
             self.workspace.index_root(root);
         }
+        self.workspace
+            .index_dependency_roots(&discover_dependency_roots(&indexed_roots));
 
         {
             let cfg = self.config.read().await.clone();
@@ -377,10 +380,16 @@ impl LanguageServer for BloodLanguageServer {
                 id: "blood-lsp-watched-files".to_string(),
                 method: "workspace/didChangeWatchedFiles".to_string(),
                 register_options: Some(json!({
-                    "watchers": [{
-                        "globPattern": "**/*.blood",
-                        "kind": 7
-                    }]
+                    "watchers": [
+                        {
+                            "globPattern": "**/*.blood",
+                            "kind": 7
+                        },
+                        {
+                            "globPattern": "**/package.lock",
+                            "kind": 7
+                        }
+                    ]
                 })),
             };
             if let Err(err) = self.client.register_capability(vec![registration]).await {
@@ -442,6 +451,9 @@ impl LanguageServer for BloodLanguageServer {
                 self.workspace.index_root(&path);
             }
         }
+        let roots = self.workspace_roots().await;
+        self.workspace
+            .index_dependency_roots(&discover_dependency_roots(&roots));
         if let Some(up) = self.upstream().await {
             up.notify(
                 "workspace/didChangeWorkspaceFolders",
@@ -453,9 +465,19 @@ impl LanguageServer for BloodLanguageServer {
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        let manifest_changed = params.changes.iter().any(|change| {
+            change.uri.path().ends_with("/package.blood")
+                || change.uri.path().ends_with("/package.lock")
+                || change.uri.path().ends_with("/workspace.blood")
+        });
         for change in &params.changes {
             self.workspace
                 .refresh_external(&change.uri, change.typ == FileChangeType::DELETED);
+        }
+        if manifest_changed {
+            let roots = self.workspace_roots().await;
+            self.workspace
+                .index_dependency_roots(&discover_dependency_roots(&roots));
         }
         if let Some(up) = self.upstream().await {
             up.notify(
